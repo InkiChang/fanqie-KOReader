@@ -17,6 +17,7 @@
 -- “延后同步执行”，保证功能可用，只是仍会短暂阻塞。
 
 local ok_ffiutil, ffiutil = pcall(require, "ffi/util")
+local ok_ffi, ffi = pcall(require, "ffi")
 local ok_UIManager, UIManager = pcall(require, "ui/uimanager")
 local ok_Log, Log = pcall(require, "fanqie.logger")
 
@@ -26,6 +27,7 @@ if not ok_json then
 end
 
 local Async = {}
+local active_handles = {}
 
 --- 当前运行环境是否支持子进程（POSIX fork）。
 function Async.is_available()
@@ -36,6 +38,35 @@ function Async.is_available()
         and type(ffiutil.readAllFromFD) == "function"
         and type(ffiutil.getNonBlockingReadSize) == "function"
         and type(ffiutil.isSubProcessDone) == "function"
+end
+
+local function close_fd(fd)
+    if not fd or not (ok_ffi and ffi) then return end
+    pcall(function() ffi.C.close(fd) end)
+end
+
+function Async.cancel_all()
+    for handle in pairs(active_handles) do
+        handle.cancel()
+    end
+end
+
+function Async.cancel(handle)
+    if handle and handle.cancel then
+        handle.cancel()
+    end
+end
+
+function Async.install_quit_cleanup(ui_manager)
+    if not ui_manager or ui_manager._fanqie_quit_cleanup then return end
+    local original_quit = ui_manager.quit
+    if type(original_quit) ~= "function" then return end
+
+    ui_manager._fanqie_quit_cleanup = true
+    ui_manager.quit = function(manager, ...)
+        Async.cancel_all()
+        return original_quit(manager, ...)
+    end
 end
 
 -- Lua 原生序列化：把子进程结果序列化为可 loadstring 的 Lua 表达式。
@@ -157,16 +188,16 @@ function Async.run(work_func, on_done, opts)
     end
 
     local handle = { pid = pid, fd = parent_read_fd, _cancelled = false }
+    active_handles[handle] = true
     local start_clock = os.time()
 
-    -- 终止并清理子进程（避免僵尸），fd 也一并关闭。
+    -- Kill first so closing/reading the pipe cannot wait on a blocked network task.
     local function cleanup(pid_ref, fd_ref)
-        if fd_ref then
-            pcall(ffiutil.readAllFromFD, fd_ref)
-        end
         if pid_ref and not ffiutil.isSubProcessDone(pid_ref) then
             pcall(ffiutil.terminateSubProcess, pid_ref)
         end
+        close_fd(fd_ref)
+        active_handles[handle] = nil
     end
 
     handle.cancel = function()
@@ -197,6 +228,7 @@ function Async.run(work_func, on_done, opts)
             if stuff_to_read then
                 local ret_str = ffiutil.readAllFromFD(parent_read_fd)
                 handle.fd = nil
+                active_handles[handle] = nil
                 if ok_Log then
                     -- 同样只报长度：这条会把子进程回传的整体（可能含 cookie）打出来
                     Log.debug("[async] parent ret_str len=" .. tostring(ret_str and #ret_str or -1))
@@ -222,6 +254,7 @@ function Async.run(work_func, on_done, opts)
                     pcall(ffiutil.readAllFromFD, parent_read_fd)
                     handle.fd = nil
                 end
+                active_handles[handle] = nil
                 result_ok, result_err = false, "subprocess exited without output"
             end
 

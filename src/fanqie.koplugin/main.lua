@@ -184,6 +184,11 @@ function FanQiePlugin:init()
     self.settings = Settings:new()
     Log.init(self.settings)
     self.client = Client:new(self.settings)
+    self._exiting = false
+    self._pre_download_generation = 0
+    if Async and Async.install_quit_cleanup then
+        Async.install_quit_cleanup(UIManager)
+    end
     self.patches_ok = Patches.verifyPatched()
     -- 尽早安装补丁（含 ReaderLink 段评链接拦截），确保已打开的书也能立即生效
     if not self.patches_ok then
@@ -2820,7 +2825,10 @@ function FanQiePlugin:preDownloadChapters(book, chapters, current_index)
             "range=" .. tostring(current_index + 1) .. "-" .. tostring(math.min(current_index + pre_download_count, total)))
     end
 
-    if current_index >= total then return end
+    if self._exiting or current_index >= total then return end
+
+    self._pre_download_generation = (self._pre_download_generation or 0) + 1
+    local generation = self._pre_download_generation
 
     -- 段评模式：预下载也传递 review=true；skip_cache_index 由父进程统一持久化索引
     local review_enabled = _state.isReviewEnabled()
@@ -2834,6 +2842,11 @@ function FanQiePlugin:preDownloadChapters(book, chapters, current_index)
     -- 顺序下载：每章在子进程执行（HTTP + 图片下载 + 落盘均在子进程），
     -- 父进程 UI 线程只做轻量轮询，不再因预下载卡顿阅读。
     local function download_one(offset)
+        if self._exiting or self._pre_download_generation ~= generation then
+            _state.pre_download_triggered = false
+            return
+        end
+
         if _state.is_downloading then
             -- 用户正在主动下载章节，稍后重试
             UIManager:scheduleIn(1.0, function()
@@ -2893,7 +2906,9 @@ function FanQiePlugin:preDownloadChapters(book, chapters, current_index)
 
     -- Delay start so user sees the current chapter first
     UIManager:scheduleIn(2.0, function()
-        download_one(1)
+        if not self._exiting and self._pre_download_generation == generation then
+            download_one(1)
+        end
     end)
 end
 
@@ -2913,6 +2928,7 @@ end
 -- 通过 Async 子进程上传，HTTP 请求在子进程执行，UI 线程仅做轻量轮询，
 -- 不再阻塞界面（消除章节开始 / 每 10 页时的几秒卡顿）。
 function FanQiePlugin:syncCurrentProgress()
+    if self._exiting then return end
     if not _state.current_book or not _state.current_chapters then return end
     local idx = _state.current_chapter_index
     if not idx or idx < 1 then return end
@@ -3333,8 +3349,10 @@ function FanQiePlugin:onCloseDocument()
     if not self:isCurrentDocFanqie() then
         return
     end
+    self._pre_download_generation = (self._pre_download_generation or 0) + 1
+    _state.pre_download_triggered = false
     -- 单文档模式：整书 EPUB 的"当前页"不属于任何一章，按章回传会把进度写坏
-    if not isSingleDocumentMode() then
+    if not self._exiting and not isSingleDocumentMode() then
         self:syncCurrentProgress()
     end
     _state.current_document_path = nil
@@ -3361,6 +3379,32 @@ function FanQiePlugin:onClose()
     _state.setTocMenuOpen(false)
 end
 
+function FanQiePlugin:onExit()
+    self._exiting = true
+    self._pre_download_generation = (self._pre_download_generation or 0) + 1
+    _state.pre_download_triggered = false
+    _state.pre_downloading = false
+    if Async and Async.cancel_all then
+        Async.cancel_all()
+    end
+end
+
+function FanQiePlugin:onRestart()
+    self:onExit()
+end
+
+function FanQiePlugin:onRequestPowerOff()
+    self:onExit()
+end
+
+function FanQiePlugin:onPowerOff()
+    self:onExit()
+end
+
+function FanQiePlugin:onReboot()
+    self:onExit()
+end
+
 function FanQiePlugin:onCloseWidget()
     self:onClose()
 end
@@ -3378,7 +3422,7 @@ function FanQiePlugin:onShowFanQieToc()
     end
 
     -- 单文档模式：目录照常能打开（点某一章会回到逐章路径），但不要按章回传进度
-    if not isSingleDocumentMode() then
+    if not isSingleDocumentMode() and not self._exiting then
         self:syncCurrentProgress()
     end
     -- Reuse showChapterListing so the reader-side TOC also gets the

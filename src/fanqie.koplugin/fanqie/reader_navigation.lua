@@ -207,6 +207,14 @@ function ReaderNavigation:preDownloadChapters(book, chapters, current_index)
         return
     end
 
+    if self._exiting then
+        _state.pre_download_triggered = false
+        return
+    end
+
+    self._pre_download_generation = (self._pre_download_generation or 0) + 1
+    local generation = self._pre_download_generation
+
     local review_enabled = _state.isReviewEnabled()
     local fetch_opts = review_enabled and { review = true, skip_cache_index = true } or { skip_cache_index = true }
     local self_ref = self
@@ -223,6 +231,12 @@ function ReaderNavigation:preDownloadChapters(book, chapters, current_index)
         end
 
         -- 如果被用户操作中断（navigateToChapter 设置 pre_download_triggered=false），停止
+        if self_ref._exiting or self_ref._pre_download_generation ~= generation then
+            _state.pre_download_triggered = false
+            _state.pre_downloading = false
+            return
+        end
+
         if not _state.pre_download_triggered then
             _state.pre_downloading = false
             if Log then Log.info("pre-download: aborted by user navigation") end
@@ -291,7 +305,8 @@ function ReaderNavigation:preDownloadChapters(book, chapters, current_index)
             _state.pre_downloading = false
 
             -- 如果已被中断，不继续调度
-            if not _state.pre_download_triggered then
+            if self_ref._exiting or self_ref._pre_download_generation ~= generation
+                or not _state.pre_download_triggered then
                 if Log then Log.info("pre-download: interrupted, stop scheduling") end
                 return
             end
@@ -315,7 +330,11 @@ function ReaderNavigation:preDownloadChapters(book, chapters, current_index)
             end
 
             -- 继续下一章
-            UIManager:scheduleIn(0.5, function() download_one(idx + 1) end)
+            UIManager:scheduleIn(0.5, function()
+                if not self_ref._exiting and self_ref._pre_download_generation == generation then
+                    download_one(idx + 1)
+                end
+            end)
         end
 
         if ok_Async and Async and Async.run then
@@ -328,7 +347,11 @@ function ReaderNavigation:preDownloadChapters(book, chapters, current_index)
     end
 
     -- 延迟启动，给UI线程让出时间
-    UIManager:scheduleIn(1.0, function() download_one(start_idx) end)
+    UIManager:scheduleIn(1.0, function()
+        if not self_ref._exiting and self_ref._pre_download_generation == generation then
+            download_one(start_idx)
+        end
+    end)
 end
 
 function ReaderNavigation:getCurrentPageProgress()

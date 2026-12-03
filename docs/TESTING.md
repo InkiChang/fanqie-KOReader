@@ -34,7 +34,7 @@ python3 tests/run_tests.py --native --lua lua5.1
 
 ```bash
 python3 scripts/package.py
-unzip -Z1 dist/fanqie.koplugin-v0.0.2.zip
+unzip -Z1 dist/fanqie.koplugin-v0.0.3.zip
 ```
 
 脚本会检查顶层目录、`_meta.lua`、`main.lua`、CRC，以及 `config.lua`、`config.local.lua`、`fanqie_device.json`、`.DS_Store` 和 `.luac` 不会进入发布包。

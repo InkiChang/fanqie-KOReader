@@ -73,11 +73,14 @@ def load_lupa_runtime():
         if extra.is_dir() and str(extra) not in sys.path:
             sys.path.insert(0, str(extra))
 
-    try:
-        from lupa.luajit21 import LuaRuntime  # type: ignore
-    except ImportError as exc:
-        return None, str(exc)
-    return LuaRuntime, None
+    errors = []
+    for module_name in ("lupa.luajit21", "lupa.lua51"):
+        try:
+            module = __import__(module_name, fromlist=["LuaRuntime"])
+            return module.LuaRuntime, module_name
+        except ImportError as exc:
+            errors.append(f"{module_name}: {exc}")
+    return None, "; ".join(errors)
 
 
 # ---------------------------------------------------------------------------
@@ -319,6 +322,7 @@ def run_embedded(specs: list[str], data_dir: pathlib.Path, strict: bool, stub_lo
         print("  解决：python scripts/bootstrap_pylibs.py  （或 pip install lupa）", file=sys.stderr)
         print("  或者：python tests/run_tests.py --native --lua <解释器路径>", file=sys.stderr)
         return 2
+    runtime_name = reason
 
     os.environ["FANQIE_REPO_ROOT"] = str(REPO_ROOT)
     os.environ["FANQIE_TEST_DATA_DIR"] = str(data_dir)
@@ -346,7 +350,7 @@ def run_embedded(specs: list[str], data_dir: pathlib.Path, strict: bool, stub_lo
     if specs:
         g.__FANQIE_SPECS = g.__PYFS_MAKE_LIST(*specs)
 
-    print(f"# driver      = lupa/luajit21 (embedded) [{sys.version.split()[0]}]")
+    print(f"# driver      = {runtime_name} (embedded) [{sys.version.split()[0]}]")
     try:
         code = lua.execute(RUN_LUA.read_text(encoding="utf-8"))
     except BaseException:  # noqa: BLE001 - 任何 Lua 异常都要把已产出的 TAP 打出来
