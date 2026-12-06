@@ -86,3 +86,19 @@ T.test("failed progress response cannot overwrite shelf cache", function(t)
         "login-required progress response is identifiable")
     t:eq(client.requested_books, nil)
 end)
+
+T.test("progress upload uses the official 0..10000 unit", function(t)
+    local captured
+    local client = {
+        post_json = function(_, _, body)
+            captured = body
+            return { code = 0 }
+        end,
+    }
+    local ClientModule = require("fanqie.client")
+    setmetatable(client, { __index = ClientModule })
+    client:update_read_progress("123", "chapter-8", 7, 0.8754)
+    t:eq(captured.read_progress, 8754, "fraction is converted before upload")
+    client:update_read_progress("123", "chapter-8", 7, 8754)
+    t:eq(captured.read_progress, 8754, "already scaled value is preserved")
+end)

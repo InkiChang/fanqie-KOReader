@@ -1149,14 +1149,29 @@ function Client:fetch_read_progress()
 end
 
 function Client:update_read_progress(book_id, item_id, index, progress)
-    return self:post_json(FanQie.update_progress_url(), {
+    local value = tonumber(progress) or 0
+    -- The official endpoint stores chapter-local progress as 0..10000.
+    -- Reader code uses 0..1, so convert at the API boundary.
+    if value >= 0 and value <= 1 then
+        value = math.floor(value * 10000 + 0.5)
+    else
+        value = math.floor(value + 0.5)
+    end
+    value = math.max(0, math.min(value, 10000))
+    local result = self:post_json(FanQie.update_progress_url(), {
         book_id = book_id,
         item_id = item_id,
-        read_progress = progress or 0,
+        read_progress = value,
         index = index,
         read_timestamp = tostring(math.floor(os.time())),
         genre_type = 0,
     })
+    local code = type(result) == "table" and tonumber(result.code)
+    if code ~= nil and code ~= 0 then
+        error("官方阅读进度更新失败: code=" .. tostring(code)
+            .. " message=" .. tostring(result.message or result.msg or ""))
+    end
+    return result
 end
 
 function Client:fetch_chapter_directory(book_id)
