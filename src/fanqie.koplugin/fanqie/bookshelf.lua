@@ -219,6 +219,8 @@ function Bookshelf:showBookshelf(opts)
                             save_shelf_cache(plugin.settings, result)
                             do_sort(result)
                             plugin:showBookList(result)
+                        elseif not ok and type(err) == "table" and err.auth_expired then
+                            plugin:showInfo(_("书架已刷新，但官方阅读进度接口要求重新登录\n请重新扫码登录后再刷新书架"))
                         end
                     end, { poll_interval = 0.3, timeout = 60 })
                 end
@@ -250,6 +252,9 @@ function Bookshelf:showBookshelf(opts)
                 if Log then Log.error("fetch shelf failed:", log_error(err or result)) end
                 -- 获取失败：回退到旧缓存，不删除任何数据
                 if force_refresh and fallback_to_cache() then
+                    if type(err) == "table" and err.auth_expired then
+                        plugin:showInfo(_("书架已刷新，但官方阅读进度接口要求重新登录\n请重新扫码登录后再刷新书架"))
+                    end
                     plugin:showInfo(_("刷新失败，显示缓存数据"))
                     return
                 end

@@ -79,7 +79,10 @@ T.test("shelf chapter id survives missing web progress", function(t)
 end)
 
 T.test("failed progress response cannot overwrite shelf cache", function(t)
-    local client = shelf_client({ code = -1, data = {} }, { { book_id = "123" } }, {})
-    t:throws(function() Bookshelf.get_shelf({ client = client }, true) end)
+    local client = shelf_client({ code = -1, message = "请先登录", data = {} }, { { book_id = "123" } }, {})
+    local ok, err = pcall(function() Bookshelf.get_shelf({ client = client }, true) end)
+    t:ok(not ok, "login-required progress response raises")
+    t:ok(type(err) == "table" and err.auth_expired == true,
+        "login-required progress response is identifiable")
     t:eq(client.requested_books, nil)
 end)

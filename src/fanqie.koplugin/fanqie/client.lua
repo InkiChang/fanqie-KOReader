@@ -1070,6 +1070,17 @@ function Client:fetch_shelf_detail(force_refresh)
     end
     
     local progress_result = self:fetch_read_progress()
+    local progress_message = type(progress_result) == "table"
+        and (progress_result.message or progress_result.msg or progress_result.errMsg)
+    local progress_code = type(progress_result) == "table" and tonumber(progress_result.code)
+    if progress_code == -1
+        or tostring(progress_message or ""):find("登录", 1, true)
+        or tostring(progress_message or ""):lower():find("login", 1, true) then
+        error({
+            auth_expired = true,
+            message = "官方阅读进度接口要求重新登录: " .. tostring(progress_message or "请先登录"),
+        })
+    end
     if type(progress_result) ~= "table" or type(progress_result.data) ~= "table"
         or (progress_result.code ~= nil and tonumber(progress_result.code) ~= 0) then
         error("官方阅读进度获取失败，本次不更新书架缓存")
