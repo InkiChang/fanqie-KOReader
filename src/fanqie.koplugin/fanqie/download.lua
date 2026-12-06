@@ -159,6 +159,7 @@ function Download.execute(parent, book, chapters, start_idx, end_idx)
         end_idx = end_idx,
         total = total,
         review_enabled = false,
+        attempts = {},
     }
 
     -- 预先计算段评开关（只读，跨子进程保持一致）
@@ -316,11 +317,29 @@ function Download.execute(parent, book, chapters, start_idx, end_idx)
 
         local function on_done(ok, result, err)
             if not ok or type(result) ~= "table" or not result.path then
+                state.attempts[item_id] = (state.attempts[item_id] or 0) + 1
+                if state.attempts[item_id] < 3 and not dialog:isCanceled() then
+                    local attempt = state.attempts[item_id] + 1
+                    if ok_Log and Log then
+                        Log.warn("[FanQie] chapter retry:", chapter_title,
+                            "attempt=" .. tostring(attempt), tostring(err or result))
+                    end
+                    dialog:setState{
+                        stage = "content",
+                        current = state.downloaded,
+                        total = state.total,
+                        chapter = chapter_title,
+                        message = string.format("请求失败，准备重试 (%d/3)", attempt),
+                    }
+                    UIManager:scheduleIn(1.5, function() schedule_next(idx) end)
+                    return
+                end
                 state.failed = state.failed + 1
                 if ok_Log and Log then
                     Log.warn("[FanQie] chapter download failed:", chapter_title, tostring(err or result))
                 end
             else
+                state.attempts[item_id] = nil
                 state.cached_chapters[result.item_id] = result.path
                 state.downloaded = state.downloaded + 1
                 -- 合并子进程限流时间戳（子进程会随退出丢失）
