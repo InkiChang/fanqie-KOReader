@@ -3363,7 +3363,7 @@ function FanQiePlugin:onCloseDocument()
     _state.setChapterNavigating(false)
 end
 
-function FanQiePlugin:onClose()
+function FanQiePlugin:_closeMenus()
     if _state.active_menu then
         UIManager:close(_state.active_menu)
         _state.active_menu = nil
@@ -3379,13 +3379,29 @@ function FanQiePlugin:onClose()
     _state.setTocMenuOpen(false)
 end
 
+function FanQiePlugin:onClose()
+    -- A document/UI close can be part of ordinary navigation (for example,
+    -- returning to the file manager).  Cancel current work and invalidate its
+    -- callbacks, but keep Async reusable until the actual quit/power event.
+    self._pre_download_generation = (self._pre_download_generation or 0) + 1
+    _state.pre_download_triggered = false
+    _state.pre_downloading = false
+    if Async and Async.cancel_all then Async.cancel_all() end
+    self:_closeMenus()
+end
+
 function FanQiePlugin:onExit()
+    if self._exiting then return end
     self._exiting = true
     self._pre_download_generation = (self._pre_download_generation or 0) + 1
     _state.pre_download_triggered = false
     _state.pre_downloading = false
-    if Async and Async.cancel_all then
-        Async.cancel_all()
+    if Async then
+        if Async.begin_shutdown then
+            Async.begin_shutdown()
+        elseif Async.cancel_all then
+            Async.cancel_all()
+        end
     end
 end
 
@@ -3406,7 +3422,7 @@ function FanQiePlugin:onReboot()
 end
 
 function FanQiePlugin:onCloseWidget()
-    self:onClose()
+    self:_closeMenus()
 end
 
 function FanQiePlugin:onShowFanQieToc()

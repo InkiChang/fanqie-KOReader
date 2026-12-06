@@ -28,6 +28,7 @@ end
 
 local Async = {}
 local active_handles = {}
+local shutting_down = false
 
 --- 当前运行环境是否支持子进程（POSIX fork）。
 function Async.is_available()
@@ -46,8 +47,14 @@ local function close_fd(fd)
 end
 
 function Async.cancel_all()
+    -- cancel() removes entries from active_handles.  Snapshot the handles first
+    -- so cleanup remains deterministic on Lua versions with weak pairs order.
+    local handles = {}
     for handle in pairs(active_handles) do
-        handle.cancel()
+        handles[#handles + 1] = handle
+    end
+    for _, handle in ipairs(handles) do
+        if handle.cancel then handle.cancel() end
     end
 end
 
@@ -57,6 +64,16 @@ function Async.cancel(handle)
     end
 end
 
+function Async.begin_shutdown()
+    if shutting_down then return end
+    shutting_down = true
+    Async.cancel_all()
+end
+
+function Async.is_shutting_down()
+    return shutting_down
+end
+
 function Async.install_quit_cleanup(ui_manager)
     if not ui_manager or ui_manager._fanqie_quit_cleanup then return end
     local original_quit = ui_manager.quit
@@ -64,7 +81,7 @@ function Async.install_quit_cleanup(ui_manager)
 
     ui_manager._fanqie_quit_cleanup = true
     ui_manager.quit = function(manager, ...)
-        Async.cancel_all()
+        Async.begin_shutdown()
         return original_quit(manager, ...)
     end
 end
@@ -123,6 +140,7 @@ end
 
 --- 延后同步执行（降级路径）：在 UI 线程跑 work_func，立即回调。
 local function run_sync(work_func, on_done, delay)
+    if shutting_down then return nil end
     if not ok_UIManager or not UIManager then
         -- 连 UIManager 都没有，直接同步执行
         local ok, result = pcall(work_func)
@@ -133,8 +151,9 @@ local function run_sync(work_func, on_done, delay)
         return nil
     end
     UIManager:scheduleIn(delay or 0, function()
+        if shutting_down then return end
         local ok, result = pcall(work_func)
-        if on_done then
+        if on_done and not shutting_down then
             if ok then on_done(true, result, nil)
             else on_done(false, nil, sanitize_err(result)) end
         end
@@ -154,6 +173,14 @@ function Async.run(work_func, on_done, opts)
     local poll_interval = opts.poll_interval or 0.125
     local timeout = opts.timeout or 60
     local delay = opts.delay or 0
+
+    -- KOReader may still dispatch a queued callback after broadcasting Close.
+    -- Refuse new work once shutdown starts; callers are being torn down and a
+    -- late callback could recreate dialogs or schedule more network activity.
+    if shutting_down then
+        if ok_Log then Log.debug("[async] shutdown in progress, skip new task") end
+        return nil
+    end
 
     if not Async.is_available() then
         if ok_Log then Log.debug("[async] 子进程不可用，降级同步执行") end
@@ -193,22 +220,32 @@ function Async.run(work_func, on_done, opts)
 
     -- Kill first so closing/reading the pipe cannot wait on a blocked network task.
     local function cleanup(pid_ref, fd_ref)
-        if pid_ref and not ffiutil.isSubProcessDone(pid_ref) then
-            pcall(ffiutil.terminateSubProcess, pid_ref)
+        if pid_ref then
+            local done_ok, done = pcall(ffiutil.isSubProcessDone, pid_ref)
+            if not done_ok or not done then
+                -- Never drain the pipe here: a blocked child may still own the
+                -- write end and readAllFromFD would make KOReader wait forever.
+                pcall(ffiutil.terminateSubProcess, pid_ref)
+            end
         end
         close_fd(fd_ref)
         active_handles[handle] = nil
     end
 
     handle.cancel = function()
+        if handle._cancelled then return end
         handle._cancelled = true
         cleanup(handle.pid, handle.fd)
+        handle.pid = nil
         handle.fd = nil
     end
 
     -- 轮询函数：每次由 UIManager:scheduleIn 在 UI 线程唤醒。
     local function poll()
-        if handle._cancelled then return end
+        if handle._cancelled or shutting_down then
+            if not handle._cancelled then handle.cancel() end
+            return
+        end
 
         -- 超时检测
         if os.difftime(os.time(), start_clock) > timeout then

@@ -1,6 +1,6 @@
 name: Release
 
-# 打 tag（形如 v0.0.3）时自动构建并发布可安装的插件包。
+# 打 tag（形如 v0.0.4）时自动构建并发布可安装的插件包。
 # 发布物只有两样：zip 本体和它的 sha256 —— 用户拿到就能核对完整性。
 
 on:
@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "要发布的已有 tag（如 v0.0.3）"
+        description: "要发布的已有 tag（如 v0.0.4）"
         required: true
         type: string
 

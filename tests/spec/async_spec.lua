@@ -92,6 +92,16 @@ T.test("async quit cleanup cancels registered child processes", function(t)
     t:eq(result, 7, "quit return value is preserved")
     t:eq(calls[1], "kill:123", "active child is terminated before shutdown")
     t:eq(calls[2], "close:45", "active pipe is closed before shutdown")
+    t:ok(Async.is_shutting_down(), "quit marks async runtime as shutting down")
+
+    -- A callback that was already queued must not start a fresh subprocess
+    -- after shutdown has begun.
+    local before = #calls
+    local skipped = Async.run(function() error("must not run") end, function()
+        t:fail("shutdown task callback should not run")
+    end)
+    t:eq(skipped, nil, "new async work is rejected after shutdown")
+    t:eq(#calls, before, "rejected work does not create another child")
 end)
 
 for key, value in pairs(previous_preload) do package.preload[key] = value end
