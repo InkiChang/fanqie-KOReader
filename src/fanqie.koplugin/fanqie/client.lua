@@ -1060,19 +1060,27 @@ function Client:fetch_shelf_detail(force_refresh)
     end
     
     local shelf_book_ids = {}
+    local shelf_items = {}
     for _, item in ipairs(book_shelf_info) do
-        if item.book_id then
-            table.insert(shelf_book_ids, item.book_id)
+        local id = Progress.book_id(item)
+        if id then
+            table.insert(shelf_book_ids, id)
+            shelf_items[tostring(id)] = item
         end
     end
     
     local progress_result = self:fetch_read_progress()
+    if type(progress_result) ~= "table" or type(progress_result.data) ~= "table"
+        or (progress_result.code ~= nil and tonumber(progress_result.code) ~= 0) then
+        error("官方阅读进度获取失败，本次不更新书架缓存")
+    end
     local progress_map = {}
-    for _, item in ipairs(Progress.records(progress_result)) do
+    local progress_records = Progress.records(progress_result)
+    for _, item in ipairs(progress_records) do
         local id = Progress.book_id(item)
-        if id ~= nil then
+        if id ~= nil and Progress.item_id(item) then
             progress_map[tostring(id)] = {
-                read_progress = Progress.read_progress(item),
+                read_progress = item.read_progress or item.readProgress,
                 index = Progress.index(item),
                 item_id = Progress.item_id(item),
             }
@@ -1080,12 +1088,26 @@ function Client:fetch_shelf_detail(force_refresh)
     end
     
     local books = {}
+    local matched, shelf_fallback = 0, 0
     for _, book_id in ipairs(shelf_book_ids) do
         local progress = progress_map[tostring(book_id)]
+        if progress then
+            matched = matched + 1
+        elseif Progress.item_id(shelf_items[tostring(book_id)]) then
+            shelf_fallback = shelf_fallback + 1
+        end
         table.insert(books, {
             book_id = book_id,
-            item_id = progress and progress.item_id or "0",
+            item_id = progress and progress.item_id
+                or Progress.item_id(shelf_items[tostring(book_id)]) or "0",
         })
+    end
+
+    local ok_log, log = pcall(require, "fanqie.logger")
+    if ok_log then
+        log.info("shelf progress: books=" .. #books,
+            "records=" .. #progress_records, "matched=" .. matched,
+            "shelf_fallback=" .. shelf_fallback)
     end
     
     local detail_result = self:post_json(FanQie.bookshelf_multidetail_url(), { books = books })
@@ -1096,6 +1118,9 @@ function Client:fetch_shelf_detail(force_refresh)
                 book.read_progress = progress.read_progress
                 book.index = progress.index
                 book.latest_read_item_id = progress.item_id
+                book.latest_read_index = progress.index
+            else
+                book.latest_read_item_id = Progress.item_id(shelf_items[tostring(book.book_id)])
             end
         end
     end
