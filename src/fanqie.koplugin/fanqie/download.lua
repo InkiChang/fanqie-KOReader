@@ -300,6 +300,9 @@ function Download.execute(parent, book, chapters, start_idx, end_idx)
         -- 子进程内下载章节（HTTP + 文件 IO），UI 线程不阻塞
         local fetch_opts = state.review_enabled and { review = true, skip_cache_index = true }
             or { skip_cache_index = true }
+        -- Background whole-book downloads are text-first: image CDN requests
+        -- are often much slower than chapter text on Kindle.
+        fetch_opts.download_images = false
         local work_fn = function()
             local path, ch, para_reviews, rate_info = Content.fetch_chapter_html(
                 client, settings, b, chapter, fetch_opts

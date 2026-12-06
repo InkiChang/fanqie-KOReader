@@ -1069,7 +1069,7 @@ local function image_unique_href(used, prefix, index, ext)
     return href
 end
 
-function Content.download_remote_images(client, xhtml, used_names, progress)
+function Content.download_remote_images(client, xhtml, used_names, progress, opts)
     local assets = {}
     used_names = used_names or {}
     local source_map = {}  -- maps URL -> local href
@@ -1534,10 +1534,11 @@ a.para-comment {
     local cache = settings:get("cache")
     local img_elapsed = 0
     -- Match menu semantics: download unless explicitly disabled (nil/true → download)
-    if cache.download_book_images ~= false then
+    if cache.download_book_images ~= false and not (opts and opts.download_images == false) then
         local used_names = {}
         local t_img = now_ms()
-        local ok_img, inline_xhtml, inline_assets = pcall(Content.download_remote_images, client, xhtml, used_names)
+        local ok_img, inline_xhtml, inline_assets = pcall(Content.download_remote_images,
+            client, xhtml, used_names, nil, opts)
         img_elapsed = now_ms() - t_img
         if ok_img and inline_xhtml then
             xhtml = inline_xhtml
