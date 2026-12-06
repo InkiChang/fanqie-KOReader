@@ -58,6 +58,8 @@ local Settings = safe_require("fanqie.settings")
 
 local Client = safe_require("fanqie.client")
 
+local Progress = safe_require("fanqie.progress")
+
 local H = safe_require("fanqie.helper")
 
 local Content = safe_require("fanqie.content")
@@ -3870,13 +3872,13 @@ function FanQiePlugin:openBook(book)
 
         -- 从云端进度中找到起始章节
         local start_index = 1
-        if result.progress and result.progress.data then
-            for _, item in ipairs(result.progress.data) do
-                if tostring(item.book_id or item.bookId) == tostring(book_id) then
-                    local target_item_id = tostring(item.item_id or item.itemId)
-                    if target_item_id and target_item_id ~= "" then
+        if result.progress and Progress then
+            for _, item in ipairs(Progress.records(result.progress)) do
+                if tostring(Progress.book_id(item)) == tostring(book_id) then
+                    local target_item_id = Progress.item_id(item)
+                    if target_item_id then
                         for idx, ch in ipairs(chapters) do
-                            if tostring(ch.itemId or ch.item_id) == target_item_id then
+                            if tostring(ch.itemId or ch.item_id) == tostring(target_item_id) then
                                 start_index = idx
                                 break
                             end

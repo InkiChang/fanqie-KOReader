@@ -2,6 +2,7 @@ local ltn12 = require("ltn12")
 local Cookie = require("fanqie.cookie")
 local FanQie = require("fanqie.fanqie")
 local H = require("fanqie.helper")
+local Progress = require("fanqie.progress")
 
 local ok_https, https = pcall(require, "ssl.https")
 local ok_http, http = pcall(require, "socket.http")
@@ -1067,12 +1068,13 @@ function Client:fetch_shelf_detail(force_refresh)
     
     local progress_result = self:fetch_read_progress()
     local progress_map = {}
-    if progress_result and progress_result.data then
-        for _, item in ipairs(progress_result.data) do
-            progress_map[tostring(item.book_id)] = {
-                read_progress = item.read_progress,
-                index = item.index,
-                item_id = item.item_id,
+    for _, item in ipairs(Progress.records(progress_result)) do
+        local id = Progress.book_id(item)
+        if id ~= nil then
+            progress_map[tostring(id)] = {
+                read_progress = Progress.read_progress(item),
+                index = Progress.index(item),
+                item_id = Progress.item_id(item),
             }
         end
     end

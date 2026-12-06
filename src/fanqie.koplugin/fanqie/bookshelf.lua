@@ -17,6 +17,7 @@ local ok_Log, Log = pcall(require, "fanqie.logger")
 local ok_Content, Content = pcall(require, "fanqie.content")
 local ok_state, _state = pcall(require, "fanqie.state")
 local ok_Async, Async = pcall(require, "fanqie.async")
+local ok_Progress, Progress = pcall(require, "fanqie.progress")
 
 -- ===== 书架内存缓存：内存主源 + 文件后备 =====
 -- 存精简后的 books 数组（与 shelf_cache.lua 同构）。
@@ -313,13 +314,19 @@ function Bookshelf:get_shelf(force_refresh)
     if type(shelf) == "table" then
         for _, item in ipairs(shelf) do
             local total_chapters = tonumber(item.serial_count or item.total_chapters or 0)
-            local read_chapters = tonumber(item.real_chapter_order or item.index or 0)
-            local progress = 0
-            if total_chapters and total_chapters > 0 then
-                progress = read_chapters / total_chapters
-            elseif item.read_progress then
-                progress = tonumber(item.read_progress) / 10000
+            local official_index = ok_Progress and Progress.index(item)
+            local official_progress = ok_Progress and Progress.read_progress(item)
+            local read_chapters = official_index and (official_index + 1)
+                or tonumber(item.real_chapter_order or item.index or 0)
+                or 0
+            local progress = official_progress
+            if progress == nil and total_chapters and total_chapters > 0 then
+                -- The API stores chapter indexes as zero-based. Keep the
+                -- visual progress useful without changing the chapter id.
+                progress = math.max(0, math.min(read_chapters / total_chapters, 1))
             end
+            progress = progress or 0
+            local latest_item_id = ok_Progress and Progress.item_id(item)
             local book = {
                 book_id = item.book_id or item.bookId or item.id,
                 title = item.book_name or item.title or item.name or "未知",
@@ -327,7 +334,7 @@ function Bookshelf:get_shelf(force_refresh)
                 cover = item.thumb_url or item.coverUrl or item.cover or item.cover_url,
                 desc = item.description or item.desc or item.abstract or "",
                 progress = progress,
-                item_id = item.item_id or item.itemId,
+                item_id = latest_item_id or item.item_id or item.itemId,
                 total_chapters = total_chapters,
                 read_chapters = read_chapters,
             }
