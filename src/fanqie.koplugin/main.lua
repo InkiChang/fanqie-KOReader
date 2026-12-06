@@ -462,64 +462,28 @@ function FanQiePlugin:showParaReviewDetail(index)
         return
     end
 
-    local self_ref = self
-    local ident = pr.ident
-    local book_id = _state.current_book and _state.current_book.book_id or ""
-    local review_index = index
-    local total_reviews = #reviews
-
-    -- 将段评获取（阻塞 HTTP）移到子进程，UI 线程仅轮询，不阻塞用户操作。
-    -- 子进程不可用时 Async.run 内部自动降级为延后同步。
-    self:showBusy(_("正在获取段评..."))
-    if Async and Async.run then
-        Async.run(function()
-            local c = Client:new(self_ref.settings)
-            local ident_str = tostring(ident)
-            local is_dahuilang = ident_str:find("czyl.cf", 1, true)
-            local is_qingtian = ident_str:find("gyks.cf", 1, true)
-
-            if Log then
-                Log.info("[段评] showParaReviewDetail(异步): idx=" .. tostring(review_index)
-                    .. " is_dahuilang=" .. tostring(is_dahuilang)
-                    .. " is_qingtian=" .. tostring(is_qingtian)
-                    .. " ident=" .. ident_str:sub(1, 80))
+    -- `ident` belongs to removed Web/大灰狼/晴天 sources.  Old cached
+    -- records must never be routed through those endpoints again.
+    if pr.item_id and self.client and self.client.official_app_get_comment_list then
+        local book_id = _state.current_book and _state.current_book.book_id or ""
+        local para_index = tonumber(pr.paragraph_index or pr.para_index or index) or index
+        local ok, list = pcall(self.client.official_app_get_comment_list, self.client,
+            book_id, tostring(pr.item_id), para_index, 20, pr.ids)
+        if ok and type(list) == "table" and #list > 0 then
+            local lines = {}
+            for i, c in ipairs(list) do
+                lines[#lines + 1] = string.format("%d. %s\n—— %s（%d 赞）",
+                    i, tostring(c.content or ""), tostring(c.user ~= "" and c.user or "匿名"),
+                    tonumber(c.digg) or 0)
             end
-
-            local ok, result
-            if is_dahuilang and not is_qingtian then
-                ok, result = pcall(function() return c:dahuilang_get_para_review(ident) end)
-            elseif is_qingtian and not is_dahuilang then
-                ok, result = pcall(function() return c:qingtian_get_para_review(ident) end)
-            else
-                ok, result = pcall(function() return c:qingtian_get_para_review(ident) end)
-                if not ok or not result then
-                    ok, result = pcall(function() return c:dahuilang_get_para_review(ident) end)
-                end
-            end
-            if not ok then error(result or "段评获取失败") end
-            return result
-        end, function(ok, result, err)
-            self_ref:_displayParaReviewDetail(review_index, total_reviews, ok, result, err)
-        end, { poll_interval = 0.125, timeout = 60 })
-    else
-        -- 降级：Async 模块未加载（极端情况），同步执行
-        local c = self_ref.client or Client:new(self_ref.settings)
-        local ident_str = tostring(ident)
-        local is_dahuilang = ident_str:find("czyl.cf", 1, true)
-        local is_qingtian = ident_str:find("gyks.cf", 1, true)
-        local ok, result
-        if is_dahuilang and not is_qingtian then
-            ok, result = pcall(function() return c:dahuilang_get_para_review(ident) end)
-        elseif is_qingtian and not is_dahuilang then
-            ok, result = pcall(function() return c:qingtian_get_para_review(ident) end)
+            self:showInfo(table.concat(lines, "\n\n"))
         else
-            ok, result = pcall(function() return c:qingtian_get_para_review(ident) end)
-            if not ok or not result then
-                ok, result = pcall(function() return c:dahuilang_get_para_review(ident) end)
-            end
+            self:showInfo(_("官方段评暂时获取失败，请重新获取本章节后再试"))
         end
-        self_ref:_displayParaReviewDetail(review_index, total_reviews, ok, result, nil)
+        return
     end
+
+    self:showInfo(_("该章节使用了旧版段评缓存，请重新获取本章节"))
 end
 
 -- 显示段评详情弹窗（纯 UI 渲染，不做网络请求）
