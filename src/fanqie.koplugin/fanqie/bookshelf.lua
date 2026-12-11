@@ -319,28 +319,21 @@ function Bookshelf:get_shelf(force_refresh)
     if type(shelf) == "table" then
         for _, item in ipairs(shelf) do
             local total_chapters = tonumber(item.serial_count or item.total_chapters) or 0
-            -- Only an index merged from an actual progress record is zero-based.
-            local official_index = Progress.index({ index = item.latest_read_index })
-            local read_chapters = official_index and (official_index + 1)
-                or tonumber(item.real_chapter_order) or 0
-            read_chapters = math.max(0, read_chapters)
-            local progress = 0
-            if total_chapters > 0 then
-                local read_units = read_chapters
-                local chapter_fraction = Progress.read_progress(item)
-                if official_index and chapter_fraction ~= nil then
-                    read_units = official_index + chapter_fraction
-                end
-                progress = math.max(0, math.min(read_units / total_chapters, 1))
+            local progress_known = item.progress_known == true
+            local read_chapters = progress_known and item.latest_read_chapter_order or 0
+            local progress = progress_known and Progress.read_progress(item) or nil
+            if progress == nil and total_chapters > 0 and read_chapters > 0 then
+                progress = math.min(read_chapters / total_chapters, 1)
             end
-            local latest_item_id = Progress.item_id(item)
+            local latest_item_id = progress_known and item.latest_read_item_id or nil
             local book = {
                 book_id = item.book_id or item.bookId or item.id,
                 title = item.book_name or item.title or item.name or "未知",
                 author = item.author_name or item.author or "",
                 cover = item.thumb_url or item.coverUrl or item.cover or item.cover_url,
                 desc = item.description or item.desc or item.abstract or "",
-                progress = progress,
+                progress = progress or 0,
+                progress_known = progress_known,
                 item_id = latest_item_id,
                 total_chapters = total_chapters,
                 read_chapters = read_chapters,
@@ -410,11 +403,13 @@ end
 
 function Bookshelf:showBookDetail(book)
     local progress_text = ""
-    if book.progress then
+    if book.progress_known == false then
+        progress_text = _("未获取进度")
+    elseif book.progress then
         progress_text = string.format(_("已读 %.1f%%"), book.progress * 100)
     end
     local chapter_text = ""
-    if book.read_chapters and book.total_chapters then
+    if book.progress_known ~= false and (book.read_chapters or 0) > 0 and book.total_chapters then
         chapter_text = string.format(_("%d/%d章"), book.read_chapters, book.total_chapters)
     end
 

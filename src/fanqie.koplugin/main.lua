@@ -786,6 +786,20 @@ function FanQiePlugin:getSettingsMenuItems()
             end,
         },
         {
+            text = _("上传阅读进度"),
+            checked_func = function()
+                return self.settings:get("sync", {}).upload_enabled ~= false
+            end,
+            keep_menu_open = true,
+            callback = function()
+                local sync = self.settings:get("sync", {})
+                sync.upload_enabled = not (sync.upload_enabled ~= false)
+                self.settings:set("sync", sync)
+                self.settings:flush()
+                self:showInfo(_("设置已保存。重新打开书籍后生效，正在发送的请求可能已提交。"))
+            end,
+        },
+        {
             text = _("读取进度同步"),
             checked_func = function()
                 local sync = self.settings:get("sync", {})
@@ -2893,8 +2907,9 @@ end
 -- Sync reading progress to server (called on chapter end and document close)
 -- 通过 Async 子进程上传，HTTP 请求在子进程执行，UI 线程仅做轻量轮询，
 -- 不再阻塞界面（消除章节开始 / 每 10 页时的几秒卡顿）。
-function FanQiePlugin:syncCurrentProgress()
-    if self._exiting then return end
+function FanQiePlugin:syncCurrentProgress(fraction)
+    if self._exiting or isSingleDocumentMode() then return end
+    if not self._progress_sync then return end
     if not _state.current_book or not _state.current_chapters then return end
     local idx = _state.current_chapter_index
     if not idx or idx < 1 then return end
@@ -2902,79 +2917,14 @@ function FanQiePlugin:syncCurrentProgress()
     if not chapter or not chapter.itemId or not _state.current_book.book_id then
         return
     end
-    local progress = self:getCurrentPageProgress()
-    local last_report = _state.getLastProgressReport(chapter.itemId)
-    if last_report and last_report.progress >= progress then
-        return
-    end
-
-    -- 提前拷贝，避免子进程闭包依赖可变的全局状态
-    local book_id = _state.current_book.book_id
-    local item_id = chapter.itemId
-    local chapter_idx = idx - 1
-    local client = self.client
-    local start_time = os.clock()
-
-    Async.run(function()
-        -- 在子进程中执行阻塞 HTTP POST
-        client:update_read_progress(book_id, item_id, chapter_idx, progress)
-        return true
-    end, function(ok, _result, err)
-        Log.info("syncCurrentProgress completed in",
-            string.format("%.3f", os.clock() - start_time), "seconds")
-        if ok then
-            _state.setLastProgressReport(item_id, progress)
-            _state.removePendingProgress(book_id, item_id)
-        else
-            if Log then Log.warn("syncCurrentProgress failed:", err) end
-            _state.addPendingProgress(book_id, item_id, chapter_idx, progress)
-        end
-    end, { delay = 0.1, poll_interval = 0.2, timeout = 30 })
+    require("fanqie.progress_sync").queue(self, _state.current_book,
+        _state.current_chapters, idx, fraction or self:getCurrentPageProgress())
 end
 
 -- Retry pending progress reports when network is available
 -- 每条待上传进度在子进程执行，顺序处理，UI 线程不阻塞。
 function FanQiePlugin:retryPendingProgress()
-    local book_id = _state.current_book and _state.current_book.book_id
-    if not book_id then return end
-
-    local start_time = os.clock()
-    UIManager:scheduleIn(0.5, function()
-        local pending = _state.getPendingProgress()
-        -- 收集本书的待上传条目为顺序列表
-        local queue = {}
-        for key, item in pairs(pending) do
-            if item.book_id == book_id then
-                table.insert(queue, item)
-            end
-        end
-        local total = #queue
-        if total == 0 then return end
-
-        local client = self.client
-        local function process_next(i)
-            if i > total then
-                Log.info("retryPendingProgress completed", total,
-                    "items in", string.format("%.3f", os.clock() - start_time), "seconds")
-                return
-            end
-            local item = queue[i]
-            Async.run(function()
-                client:update_read_progress(item.book_id, item.item_id, item.chapter_idx, item.progress)
-                return true
-            end, function(ok, _r, err)
-                if ok then
-                    _state.setLastProgressReport(item.item_id, item.progress)
-                    _state.removePendingProgress(item.book_id, item.item_id)
-                else
-                    if Log then Log.warn("retryPendingProgress item failed:", item.item_id, err) end
-                end
-                -- 处理下一条
-                UIManager:scheduleIn(0, function() process_next(i + 1) end)
-            end, { poll_interval = 0.2, timeout = 30 })
-        end
-        process_next(1)
-    end)
+    require("fanqie.progress_sync").flush(self)
 end
 
 function FanQiePlugin:onPageUpdate(pageno)
@@ -3142,31 +3092,7 @@ function FanQiePlugin:onEndOfBook()
     local chapters = _state.current_chapters
     local book = _state.current_book
 
-    if book.book_id and current_idx > 0 then
-        local chapter = chapters[current_idx]
-        if chapter and chapter.itemId then
-            local last_report = _state.getLastProgressReport(chapter.itemId)
-            if not last_report or last_report.progress < 1.0 then
-                local book_id = book.book_id
-                local item_id = chapter.itemId
-                local idx = current_idx
-                local client = self.client
-                -- 子进程上传进度=1.0，避免阻塞末页翻章体验
-                Async.run(function()
-                    client:update_read_progress(book_id, item_id, idx - 1, 1.0)
-                    return true
-                end, function(ok, _r, err)
-                    if ok then
-                        _state.setLastProgressReport(item_id, 1.0)
-                        _state.removePendingProgress(book_id, item_id)
-                    else
-                        if Log then Log.warn("onEndOfBook progress upload failed:", err) end
-                        _state.addPendingProgress(book_id, item_id, idx - 1, 1.0)
-                    end
-                end, { delay = 0.1, poll_interval = 0.2, timeout = 30 })
-            end
-        end
-    end
+    self:syncCurrentProgress(1)
 
     local next_idx = current_idx + 1
 
@@ -3318,7 +3244,8 @@ function FanQiePlugin:onCloseDocument()
     self._pre_download_generation = (self._pre_download_generation or 0) + 1
     _state.pre_download_triggered = false
     -- 单文档模式：整书 EPUB 的"当前页"不属于任何一章，按章回传会把进度写坏
-    if not self._exiting and not isSingleDocumentMode() then
+    if not self._exiting and not isSingleDocumentMode()
+        and self.settings:get("sync", {}).upload_on_close ~= false then
         self:syncCurrentProgress()
     end
     _state.current_document_path = nil
@@ -3352,7 +3279,7 @@ function FanQiePlugin:onClose()
     self._pre_download_generation = (self._pre_download_generation or 0) + 1
     _state.pre_download_triggered = false
     _state.pre_downloading = false
-    if Async and Async.cancel_all then Async.cancel_all() end
+    if Async and Async.cancel_all then Async.cancel_all(self._progress_upload_handle) end
     self:_closeMenus()
 end
 
@@ -3794,6 +3721,7 @@ function FanQiePlugin:_openBookWithCache(book, cached_chapters)
 end
 
 function FanQiePlugin:openBook(book)
+    self._progress_sync = nil
     if not self.patches_ok then
         Patches.install()
         self.patches_ok = true
@@ -3828,12 +3756,21 @@ function FanQiePlugin:openBook(book)
         local b = { book_id = book_id }
         local fetched = Content.fetch_catalog(client, b)
         local progress = nil
+        local sync_snapshot = nil
+        if settings:get("sync", {}).upload_enabled ~= false then
+            local ok_s, records = pcall(client.fetch_app_read_progress, client, { tostring(book_id) })
+            if ok_s then sync_snapshot = { ok = true, record = records[1] } end
+        end
         if pull_progress then
-            local ok_p, p = pcall(function() return client:fetch_read_progress() end)
-            if ok_p then progress = p end
+            if sync_snapshot then
+                progress = { code = 0, data = sync_snapshot.record and { sync_snapshot.record } or {} }
+            else
+                local ok_p, p = pcall(function() return client:fetch_read_progress({ book_id }) end)
+                if ok_p then progress = p end
+            end
         end
         -- 多值打包成 table（Async.run work_func 只能返回单值）
-        return { chapters = fetched, progress = progress }
+        return { chapters = fetched, progress = progress, sync_snapshot = sync_snapshot }
     end, function(ok, result, err)
         self:closeBusy()
         if not ok or type(result) ~= "table" then
@@ -3870,8 +3807,13 @@ function FanQiePlugin:openBook(book)
             getCachedChapters(self, book)
         end)
 
+        require("fanqie.progress_sync").begin(self, book_id, chapters, result.sync_snapshot)
+        if settings:get("sync", {}).upload_enabled ~= false and not result.sync_snapshot then
+            self:showInfo(_("未能核对官方进度，本次阅读暂不上传。联网后请重新打开书籍。"))
+        end
         -- 从云端进度中找到起始章节
         local start_index = 1
+        local progress_matched = false
         if result.progress and Progress then
             for _, item in ipairs(Progress.records(result.progress)) do
                 if tostring(Progress.book_id(item)) == tostring(book_id) then
@@ -3880,6 +3822,7 @@ function FanQiePlugin:openBook(book)
                         for idx, ch in ipairs(chapters) do
                             if tostring(ch.itemId or ch.item_id) == tostring(target_item_id) then
                                 start_index = idx
+                                progress_matched = true
                                 break
                             end
                         end
@@ -3890,7 +3833,7 @@ function FanQiePlugin:openBook(book)
         end
 
         -- 云端进度未命中当前书籍时，回退到 book.item_id（书架中的上次阅读章节）
-        if start_index == 1 and book.item_id then
+        if not progress_matched and book.item_id then
             local target_item_id = tostring(book.item_id)
             for idx, ch in ipairs(chapters) do
                 if tostring(ch.itemId or ch.item_id) == target_item_id then

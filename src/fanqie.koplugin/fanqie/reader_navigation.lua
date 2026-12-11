@@ -363,7 +363,8 @@ function ReaderNavigation:getCurrentPageProgress()
     return current_page / total_pages
 end
 
-function ReaderNavigation:syncCurrentProgress()
+function ReaderNavigation:syncCurrentProgress(fraction)
+    if self._exiting or _state.single_document_mode or not self._progress_sync then return end
     if not _state.current_book or not _state.current_chapters then return end
     local book = _state.current_book
     local chapters = _state.current_chapters
@@ -374,44 +375,12 @@ function ReaderNavigation:syncCurrentProgress()
     local chapter = chapters[current_idx]
     if not chapter or not chapter.itemId then return end
 
-    local page_progress = self:getCurrentPageProgress()
-    local chapter_progress = (current_idx - 1 + page_progress) / #chapters
-
-    local last_report = _state.getLastProgressReport(chapter.itemId)
-    if last_report and last_report.progress >= page_progress then
-        return
-    end
-
-    local book_id = book.book_id
-    local item_id = chapter.itemId
-    local idx = current_idx
-
-    UIManager:scheduleIn(1.0, function()
-        local ok, err = pcall(function()
-            self.client:update_read_progress(book_id, item_id, idx - 1, page_progress)
-        end)
-        if ok then
-            _state.setLastProgressReport(item_id, page_progress)
-            _state.removePendingProgress(book_id, item_id)
-        else
-            _state.addPendingProgress(book_id, item_id, idx - 1, page_progress)
-        end
-    end)
+    require("fanqie.progress_sync").queue(self, book, chapters, current_idx,
+        fraction or self:getCurrentPageProgress())
 end
 
 function ReaderNavigation:retryPendingProgress()
-    local pending = _state.getPendingProgressList()
-    if not pending or #pending == 0 then return end
-
-    for _, item in ipairs(pending) do
-        local ok, err = pcall(function()
-            self.client:update_read_progress(item.book_id, item.item_id, item.chapter_index, item.progress)
-        end)
-        if ok then
-            _state.setLastProgressReport(item.item_id, item.progress)
-            _state.removePendingProgress(item.book_id, item.item_id)
-        end
-    end
+    require("fanqie.progress_sync").flush(self)
 end
 
 function ReaderNavigation:onPageUpdate(pageno)
@@ -495,28 +464,7 @@ function ReaderNavigation:onEndOfBook()
     local book = _state.current_book
     if Log then Log.info("fanqie onEndOfBook triggered: current_idx=", current_idx, "total_chapters=", #chapters) end
 
-    if book.book_id and current_idx > 0 then
-        local chapter = chapters[current_idx]
-        if chapter and chapter.itemId then
-            local last_report = _state.getLastProgressReport(chapter.itemId)
-            if not last_report or last_report.progress < 1.0 then
-                local book_id = book.book_id
-                local item_id = chapter.itemId
-                local idx = current_idx
-                UIManager:scheduleIn(0.1, function()
-                    local ok, err = pcall(function()
-                        self.client:update_read_progress(book_id, item_id, idx - 1, 1.0)
-                    end)
-                    if ok then
-                        _state.setLastProgressReport(item_id, 1.0)
-                        _state.removePendingProgress(book_id, item_id)
-                    else
-                        _state.addPendingProgress(book_id, item_id, idx - 1, 1.0)
-                    end
-                end)
-            end
-        end
-    end
+    self:syncCurrentProgress(1)
 
     local next_idx = current_idx + 1
 

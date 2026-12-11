@@ -14,6 +14,7 @@ local defaults = {
     books = {},
     downloads = {},
     sync = {
+        upload_enabled = true,
         pull_on_open = true,
         upload_on_close = true,
         ask_on_conflict = true,

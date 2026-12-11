@@ -2,6 +2,21 @@
 
 本文记录 `0.0.4` 当前实现使用的数据源、设备身份和正文 fallback 行为。接口是运行时实现细节，番茄可能随时调整；请以源码和真机测试为准。
 
+## 阅读进度
+
+- 先读取 `fanqienovel.com/api/reader/book/progress`，该列表不保证包含书架中所有书籍的进度。
+- 对缺失的书籍，复用已有 Android 身份和账号 Cookie，调用官方 App `POST /reading/bookapi/read_progress/get/v1/`，每批最多 50 本。此 POST 是查询接口，body 为 `{"book_ids":{"0":[书籍ID]}}`，不提交阅读位置。
+- 19 位 ID 必须保持原始十进制精度；请求不跟随重定向，不把账号 Cookie 发送给第三方备用源，不自动重新注册设备。
+- App `progress_rate` 是整书 0..1 比例，网页 `read_progress` 是整书 0..10000；`item_progress_rate` 是另一字段，不能混用。章节序号按进度 `item_id` 匹配详情取得，不能用 `index` 或 `order` 猜测。
+- 网页 `read_item_list` 只有章节 ID 列表，没有逐条时间戳。实测其第一项可能与 App 最后阅读位置不同，不能据此恢复准确进度。
+- 补查失败保留已成功读取的数据；两边都没有有效记录时显示“未获取进度”。
+- 上传使用官方 `POST /api/reader/book/update_progress`，整书比例按 `(章节序号 - 1 + 章内比例) / 目录章节数` 转为 0..10000。不再将章内比例直接当成整书比例，`index` 不写入章节序号。
+- 打开书籍时读取 App 进度快照，上传前再次按 ID 核对章节、比例和时间戳。云端改变、设备时钟落后或回读旧章节时不覆盖；请求结果不明确或读回不一致时暂停本书上传并提示。一次会话串行上传，只保留最新待提交位置，不重放旧版队列。
+- 同步核对与写入不是服务端原子比较交换，不能排除两台设备在两次请求之间同时更新的竞争。不要把客户端检查描述成绝对不会覆盖。
+- 关闭文档允许上传子进程继续；真正退出、重启、关机仍终止全部任务，不阻塞退出。离线打开、初始核对失败的会话不上传。`upload_enabled`、`upload_on_close` 生效；没有按分钟轮询。
+
+App 查询协议参考 [fqapp 历史公开实现 account_library.rs](https://github.com/ch6vip/novel-sound/blob/11f463a99b486b339192e5cdc8b9ff55d6ab5850/rust/src/endpoints/account_library.rs)，已通过本机只读实测验证。
+
 ## 当前正文源
 
 插件正文请求按优先级尝试两个源：

@@ -28,7 +28,7 @@
 ## Android 设备身份、签名与解密研究
 
 - [imengying/unidbg](https://github.com/imengying/unidbg)：用于理解 Android/native 调用链和设备注册流程的研究参考。本插件不嵌入 JVM/native 模拟器，也不依赖 Unidbg 后端。
-- [ch6vip/fqapp](https://github.com/ch6vip/fqapp)：用于核对设备注册字段、请求签名和正文解密步骤；实现已在 Lua 中独立重写。
+- [ch6vip/fqapp](https://github.com/ch6vip/fqapp)：用于核对设备注册字段、请求签名和正文解密步骤；实现已在 Lua 中独立重写。另参考其历史公开 `account_library.rs` 的只读 App 进度批量查询协议，并经真实响应验证后实现缺失进度补查。
 
 设备身份文件 `fanqie_device.json` 仅在运行时生成或读取，发布包会排除该文件、Cookie、Token、日志和缓存。番茄接口可能随时变更，相关实现不承诺长期稳定。
 

@@ -46,7 +46,7 @@ local function close_fd(fd)
     pcall(function() ffi.C.close(fd) end)
 end
 
-function Async.cancel_all()
+function Async.cancel_all(except)
     -- cancel() removes entries from active_handles.  Snapshot the handles first
     -- so cleanup remains deterministic on Lua versions with weak pairs order.
     local handles = {}
@@ -54,7 +54,7 @@ function Async.cancel_all()
         handles[#handles + 1] = handle
     end
     for _, handle in ipairs(handles) do
-        if handle.cancel then handle.cancel() end
+        if handle ~= except and handle.cancel then handle.cancel() end
     end
 end
 

@@ -23,6 +23,8 @@ function manager:scheduleIn(_, callback)
 end
 
 local original_difftime = os.difftime
+local original_time = os.time
+os.time = function() return now end
 os.difftime = function() return 2 end
 
 local function run_next()
@@ -74,6 +76,16 @@ T.test("async timeout terminates child before closing pipe", function(t)
     t:eq(callback_err, "async timeout", "timeout error remains stable")
 end)
 
+T.test("document close may preserve an upload while cancelling other jobs", function(t)
+    calls, scheduled = {}, {}
+    local upload = Async.run(function() end, nil, { timeout = 60 })
+    Async.run(function() end, nil, { timeout = 60 })
+    Async.cancel_all(upload)
+    t:eq(#calls, 2, "only the other child and pipe are cancelled")
+    Async.cancel_all()
+    t:eq(#calls, 4, "full shutdown still cancels the preserved upload")
+end)
+
 T.test("async quit cleanup cancels registered child processes", function(t)
     local quit_called = false
     local quit_manager = { quit = function(_, code)
@@ -111,8 +123,6 @@ end
 package.loaded["ui/uimanager"] = nil
 require("koreader")
 os.time = original_time
-local original_time = os.time
-os.time = function() return now end
 os.difftime = original_difftime
 for _, key in ipairs({ "ffi", "ffi/util", "ui/uimanager", "fanqie.logger" }) do
     package.preload[key] = previous_preload[key]

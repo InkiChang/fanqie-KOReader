@@ -97,10 +97,8 @@ function M.read_progress(item)
     if type(item) ~= "table" then return nil end
     local value = tonumber(item.read_progress or item.readProgress or item.progress)
     if not value or value ~= value or math.abs(value) == math.huge then return nil end
-    -- The plugin uploads 0..1. Older API responses may use 0..10000.
-    if value > 1 then
-        value = value / 10000
-    end
+    -- Official read_progress is whole-book progress in basis points, even at 1.
+    value = value / 10000
     return math.max(0, math.min(value, 1))
 end
 

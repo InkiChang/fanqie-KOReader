@@ -12,6 +12,7 @@ return {
 
     sync = {
         pull_on_open = true,
+        upload_enabled = true,
         upload_on_close = true,
     },
 

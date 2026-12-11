@@ -25,6 +25,7 @@ local ok_gettext, gettext = pcall(require, "gettext")
 local _ = ok_gettext and gettext or function(text) return text end
 
 local function status_text(book)
+    if book.progress_known == false then return _("未获取进度") end
     local progress = tonumber(book.progress or 0) or 0
     if progress >= 1 then return _("已读完") end
     local read_chapters = tonumber(book.read_chapters or 0) or 0

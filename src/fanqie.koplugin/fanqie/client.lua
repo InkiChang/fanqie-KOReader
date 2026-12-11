@@ -30,6 +30,7 @@ local unpack_args = unpack or table.unpack
 -- invoked from get_chapter_content_with_fallback (not inside each fetcher).
 
 local Client = {}
+Client.progress_upload_enabled = true
 Client.__index = Client
 
 -- SHELF_CACHE：fetch_shelf_detail 内部短缓存，按 cookie_hash 做 key，10 分钟 TTL。
@@ -888,6 +889,8 @@ function Client:post_json(url, data, opts)
         method = "POST",
         headers = headers,
         body = self:json_encode(data),
+        redirect = opts.redirect,
+        timeout = opts.timeout,
     })
     local set_cookie = header_value(resp_headers, "set-cookie")
     if set_cookie then
@@ -1069,12 +1072,10 @@ function Client:fetch_shelf_detail(force_refresh)
         end
     end
     
-    local progress_result = self:fetch_read_progress()
+    local progress_result = self:fetch_read_progress(shelf_book_ids)
     local progress_message = type(progress_result) == "table"
         and (progress_result.message or progress_result.msg or progress_result.errMsg)
-    local progress_code = type(progress_result) == "table" and tonumber(progress_result.code)
-    if progress_code == -1
-        or tostring(progress_message or ""):find("登录", 1, true)
+    if tostring(progress_message or ""):find("登录", 1, true)
         or tostring(progress_message or ""):lower():find("login", 1, true) then
         error({
             auth_expired = true,
@@ -1125,13 +1126,18 @@ function Client:fetch_shelf_detail(force_refresh)
     if detail_result and detail_result.data and detail_result.data.detail_list then
         for _, book in ipairs(detail_result.data.detail_list) do
             local progress = progress_map[tostring(book.book_id)]
-            if progress then
-                book.read_progress = progress.read_progress
-                book.index = progress.index
-                book.latest_read_item_id = progress.item_id
-                book.latest_read_index = progress.index
-            else
-                book.latest_read_item_id = Progress.item_id(shelf_items[tostring(book.book_id)])
+            local personal = progress or shelf_items[tostring(book.book_id)]
+            local item_id = Progress.item_id(personal)
+            book.progress_known = item_id ~= nil
+            book.latest_read_item_id = item_id
+            book.read_progress = personal and (personal.read_progress or personal.readProgress)
+            book.latest_read_chapter_order = nil
+            -- multidetail describes the requested item; index=0 is NOT chapter 1.
+            local order = tonumber(book.real_chapter_order)
+            if item_id and tostring(book.item_id) == tostring(item_id)
+                and order and order >= 1 and order < math.huge
+                and order == math.floor(order) then
+                book.latest_read_chapter_order = order
             end
         end
     end
@@ -1144,34 +1150,75 @@ function Client:fetch_shelf_detail(force_refresh)
     return detail_result
 end
 
-function Client:fetch_read_progress()
-    return self:get_json(FanQie.progress_url())
+function Client:fetch_app_read_progress(book_ids)
+    local AppProgress = require("fanqie.app_progress")
+    local did, iid = self:_official_app_identity(false)
+    local url, query, body = AppProgress.build(book_ids, did, iid)
+    local headers = AppProgress.headers(query, body, did)
+    headers.Cookie = Cookie.to_header(self.settings:get("cookies", {}))
+    local text, code = self:request({
+        url = url, method = "POST", body = body, headers = headers,
+        redirect = false, timeout = 15,
+    })
+    if code ~= 200 then error("App progress lookup HTTP " .. tostring(code)) end
+    return AppProgress.records(self:json_decode(text), book_ids)
 end
 
-function Client:update_read_progress(book_id, item_id, index, progress)
-    local value = tonumber(progress) or 0
-    -- The official endpoint stores chapter-local progress as 0..10000.
-    -- Reader code uses 0..1, so convert at the API boundary.
-    if value >= 0 and value <= 1 then
-        value = math.floor(value * 10000 + 0.5)
-    else
-        value = math.floor(value + 0.5)
+function Client:fetch_read_progress(book_ids)
+    local result = self:get_json(FanQie.progress_url())
+    if type(result) ~= "table" or type(result.data) ~= "table"
+        or (result.code ~= nil and tonumber(result.code) ~= 0) or not book_ids then
+        return result
     end
-    value = math.max(0, math.min(value, 10000))
-    local result = self:post_json(FanQie.update_progress_url(), {
-        book_id = book_id,
-        item_id = item_id,
-        read_progress = value,
-        index = index,
-        read_timestamp = tostring(math.floor(os.time())),
-        genre_type = 0,
-    })
-    local code = type(result) == "table" and tonumber(result.code)
-    if code ~= nil and code ~= 0 then
-        error("官方阅读进度更新失败: code=" .. tostring(code)
-            .. " message=" .. tostring(result.message or result.msg or ""))
+    local records, found, missing = Progress.records(result), {}, {}
+    for _, record in ipairs(records) do
+        if Progress.item_id(record) then found[tostring(Progress.book_id(record))] = true end
     end
+    for _, id in ipairs(book_ids) do
+        id = tostring(id)
+        if not found[id] then
+            missing[#missing + 1] = id
+            found[id] = true
+        end
+    end
+    if #missing == 0 then return result end
+    local AppProgress = require("fanqie.app_progress")
+    local recovered, failed = 0, false
+    for first = 1, #missing, AppProgress.BATCH_SIZE do
+        local batch = {}
+        for i = first, math.min(first + AppProgress.BATCH_SIZE - 1, #missing) do
+            batch[#batch + 1] = missing[i]
+        end
+        local ok, extra = pcall(self.fetch_app_read_progress, self, batch)
+        if not ok then
+            failed = true
+            break
+        end
+        for _, record in ipairs(extra) do
+            for i = #records, 1, -1 do
+                if tostring(Progress.book_id(records[i])) == record.book_id then
+                    table.remove(records, i)
+                end
+            end
+            records[#records + 1] = record
+        end
+        recovered = recovered + #extra
+    end
+    local ok_log, log = pcall(require, "fanqie.logger")
+    if ok_log then
+        log.info("App progress lookup: requested=" .. #missing,
+            "recovered=" .. recovered, "failed=" .. tostring(failed))
+    end
+    -- Keep successful web records even when the optional App lookup fails.
+    result.data = records
     return result
+end
+
+function Client:update_read_progress(intent)
+    -- Old chapter-local callers and pre-fix retry queues cannot upload.
+    assert(type(intent) == "table" and type(intent.chapters) == "table"
+        and type(intent.timestamp) == "number", "Legacy progress upload rejected")
+    return require("fanqie.progress_sync").upload(self, intent)
 end
 
 function Client:fetch_chapter_directory(book_id)
@@ -1228,7 +1275,7 @@ end
 -- ============================================================================
 
 --- 取设备身份：优先 <数据目录>/fanqie_device.json，其次设置里的字段
-function Client:_official_app_identity()
+function Client:_official_app_identity(allow_registration)
     local did, iid = "", ""
     local ok_ds, ds = pcall(require, "datastorage")
     if ok_ds and ds then
@@ -1251,6 +1298,9 @@ function Client:_official_app_identity()
     if iid == "" then iid = H.trim(cfg.install_id or "") end
     if did == "0" then did = "" end
     if iid == "0" then iid = "" end
+    if allow_registration == false and (did == "" or iid == "") then
+        error("App progress lookup requires an existing Android identity")
+    end
 
     -- 还是缺 → **自动注册一次**（这样用户不需要手动放任何文件）
     if did == "" or iid == "" then
