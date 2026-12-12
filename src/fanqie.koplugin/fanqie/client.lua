@@ -24,7 +24,21 @@ end
 
 local DEFAULT_TIMEOUT_SECONDS = 15
 local SHELF_CACHE_TTL = 5 * 60 -- 5 minutes for shelf cache
+local SHELF_REFRESH_BUDGET_SECONDS = 55
+local SHELF_DETAIL_TIMEOUT_SECONDS = 15
+local SHELF_PUBLISH_RESERVE_SECONDS = 5
 local unpack_args = unpack or table.unpack
+
+local function remaining_seconds(deadline, clock)
+    if not deadline then return nil end
+    return deadline - clock()
+end
+
+local function bounded_timeout(maximum, remaining)
+    if remaining == nil then return maximum end
+    if remaining <= 0 then return nil end
+    return math.min(maximum, remaining)
+end
 
 -- Rate limiting is now handled per-source by fanqie.sources.SourceManager,
 -- invoked from get_chapter_content_with_fallback (not inside each fetcher).
@@ -930,6 +944,7 @@ function Client:get_json(url, opts)
         url = url,
         method = "GET",
         headers = headers,
+        timeout = opts.timeout,
     })
     local set_cookie = header_value(resp_headers, "set-cookie")
     if set_cookie then
@@ -1019,14 +1034,17 @@ function Client:get_binary(url, opts)
     end
 end
 
-function Client:fetch_shelf_info()
+function Client:fetch_shelf_info(options)
+    options = options or {}
     local params = FanQie.make_shelf_params()
     local url = FanQie.shelf_url() .. "?"
     local parts = {}
     for key, value in pairs(params) do
         table.insert(parts, key .. "=" .. H.url_encode(value))
     end
-    return self:get_json(url .. table.concat(parts, "&"))
+    return self:get_json(url .. table.concat(parts, "&"), {
+        timeout = options.timeout,
+    })
 end
 
 function Client:clear_shelf_cache()
@@ -1042,8 +1060,22 @@ local function get_cookie_hash(cookies)
     return table.concat(parts, ";")
 end
 
-function Client:fetch_shelf_detail(force_refresh)
-    local now = os.time()
+function Client:fetch_shelf_detail(force_refresh, options)
+    options = options or {}
+    local clock = options.clock or self._shelf_refresh_clock
+        or self._progress_lookup_clock or os.time
+    local now = clock()
+    local budget = tonumber(options.budget_seconds
+        or self._shelf_refresh_budget or SHELF_REFRESH_BUDGET_SECONDS)
+        or SHELF_REFRESH_BUDGET_SECONDS
+    local deadline = tonumber(options.deadline) or (now + budget)
+    local detail_reserve = tonumber(options.detail_reserve_seconds)
+        or SHELF_DETAIL_TIMEOUT_SECONDS
+    local publish_reserve = tonumber(options.publish_reserve_seconds)
+        or SHELF_PUBLISH_RESERVE_SECONDS
+    -- Optional App lookups may use only the time left after reserving one
+    -- complete detail request and enough room to publish the shelf result.
+    local optional_deadline = deadline - detail_reserve - publish_reserve
     local cookies = self.settings:get("cookies", {})
     local cache_key = next(cookies) and get_cookie_hash(cookies) or "default"
     local cached = SHELF_CACHE[cache_key]
@@ -1052,7 +1084,12 @@ function Client:fetch_shelf_detail(force_refresh)
     end
     
     -- 书架直接使用官方 API
-    local shelf_info = self:fetch_shelf_info()
+    local shelf_timeout = bounded_timeout(DEFAULT_TIMEOUT_SECONDS,
+        remaining_seconds(optional_deadline, clock))
+    if not shelf_timeout then
+        error("书架刷新时间预算已耗尽")
+    end
+    local shelf_info = self:fetch_shelf_info({ timeout = shelf_timeout })
     if type(shelf_info) ~= "table" or type(shelf_info.data) ~= "table" then
         return { code = 0, data = { detail_list = {} } }
     end
@@ -1072,7 +1109,11 @@ function Client:fetch_shelf_detail(force_refresh)
         end
     end
     
-    local progress_result = self:fetch_read_progress(shelf_book_ids)
+    local progress_result = self:fetch_read_progress(shelf_book_ids, {
+        clock = clock,
+        deadline = optional_deadline,
+        supplement_app = true,
+    })
     local progress_message = type(progress_result) == "table"
         and (progress_result.message or progress_result.msg or progress_result.errMsg)
     if tostring(progress_message or ""):find("登录", 1, true)
@@ -1122,7 +1163,14 @@ function Client:fetch_shelf_detail(force_refresh)
             "shelf_fallback=" .. shelf_fallback)
     end
     
-    local detail_result = self:post_json(FanQie.bookshelf_multidetail_url(), { books = books })
+    local detail_timeout = bounded_timeout(SHELF_DETAIL_TIMEOUT_SECONDS,
+        remaining_seconds(deadline - publish_reserve, clock))
+    if not detail_timeout then
+        error("书架详情请求超出刷新时间预算")
+    end
+    local detail_result = self:post_json(FanQie.bookshelf_multidetail_url(), {
+        books = books,
+    }, { timeout = detail_timeout })
     if detail_result and detail_result.data and detail_result.data.detail_list then
         for _, book in ipairs(detail_result.data.detail_list) do
             local progress = progress_map[tostring(book.book_id)]
@@ -1150,7 +1198,8 @@ function Client:fetch_shelf_detail(force_refresh)
     return detail_result
 end
 
-function Client:fetch_app_read_progress(book_ids)
+function Client:fetch_app_read_progress(book_ids, options)
+    options = options or {}
     local AppProgress = require("fanqie.app_progress")
     local did, iid = self:_official_app_identity(false)
     local url, query, body = AppProgress.build(book_ids, did, iid)
@@ -1158,14 +1207,25 @@ function Client:fetch_app_read_progress(book_ids)
     headers.Cookie = Cookie.to_header(self.settings:get("cookies", {}))
     local text, code = self:request({
         url = url, method = "POST", body = body, headers = headers,
-        redirect = false, timeout = 15,
+        redirect = false, timeout = options.timeout or DEFAULT_TIMEOUT_SECONDS,
     })
     if code ~= 200 then error("App progress lookup HTTP " .. tostring(code)) end
     return AppProgress.records(self:json_decode(text), book_ids)
 end
 
-function Client:fetch_read_progress(book_ids)
-    local result = self:get_json(FanQie.progress_url())
+function Client:fetch_read_progress(book_ids, options)
+    options = options or {}
+    local clock = options.clock or self._progress_lookup_clock or os.time
+    local budget = tonumber(options.budget_seconds or self._progress_lookup_budget or 40) or 40
+    local deadline = tonumber(options.deadline) or (clock() + budget)
+    local progress_timeout = bounded_timeout(DEFAULT_TIMEOUT_SECONDS,
+        remaining_seconds(deadline, clock))
+    if not progress_timeout then
+        return { code = -1, message = "阅读进度请求超出刷新时间预算" }
+    end
+    local result = self:get_json(FanQie.progress_url(), {
+        timeout = progress_timeout,
+    })
     if type(result) ~= "table" or type(result.data) ~= "table"
         or (result.code ~= nil and tonumber(result.code) ~= 0) or not book_ids then
         return result
@@ -1181,18 +1241,29 @@ function Client:fetch_read_progress(book_ids)
             found[id] = true
         end
     end
-    if #missing == 0 then return result end
+    if #missing == 0 or options.supplement_app == false then return result end
     local AppProgress = require("fanqie.app_progress")
     local recovered, failed = 0, false
     for first = 1, #missing, AppProgress.BATCH_SIZE do
+        -- Keep time for the shelf detail request and result publication inside
+        -- the parent's watchdog.  Successful batches remain in `records` when
+        -- the optional lookup budget is exhausted.
+        local remaining = remaining_seconds(deadline, clock)
+        if not remaining or remaining <= 0 then break end
         local batch = {}
         for i = first, math.min(first + AppProgress.BATCH_SIZE - 1, #missing) do
             batch[#batch + 1] = missing[i]
         end
-        local ok, extra = pcall(self.fetch_app_read_progress, self, batch)
+        local batch_timeout = bounded_timeout(DEFAULT_TIMEOUT_SECONDS, remaining)
+        local ok, extra = pcall(self.fetch_app_read_progress, self, batch, {
+            timeout = batch_timeout,
+        })
         if not ok then
             failed = true
             break
+        end
+        if clock() >= deadline then
+            failed = true
         end
         for _, record in ipairs(extra) do
             for i = #records, 1, -1 do
@@ -1203,6 +1274,7 @@ function Client:fetch_read_progress(book_ids)
             records[#records + 1] = record
         end
         recovered = recovered + #extra
+        if failed then break end
     end
     local ok_log, log = pcall(require, "fanqie.logger")
     if ok_log then

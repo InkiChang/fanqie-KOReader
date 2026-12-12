@@ -18,6 +18,19 @@ python3 tests/run_tests.py --native --lua lua5.1
 
 当前测试基座使用 Lua 5.1 兼容语义。若当前 Python 环境没有 `lupa.luajit21`，测试脚本会明确退出并提示原因；这不代表插件运行时失败。
 
+进度同步回归使用以下三组命令；在仅有 Lua 5.1 的机器上，`content.lua`
+包含 LuaJIT 语法，因此不能把完整非 strict discovery 当作纯逻辑绿灯：
+
+```bash
+python3 -I tests/run_tests.py progress_spec progress_sync_spec settings_spec \
+  app_progress_spec async_spec main_progress_spec
+python3 -I tests/run_tests.py harness_spec cookie_spec logging_spec \
+  main_progress_spec progress_sync_spec settings_spec app_progress_spec \
+  progress_spec async_spec
+python3 -I tests/run_tests.py --strict progress_sync_spec settings_spec \
+  app_progress_spec async_spec
+```
+
 ## 当前用例
 
 | 文件 | 覆盖 |
@@ -29,12 +42,18 @@ python3 tests/run_tests.py --native --lua lua5.1
 | `sign_crypto_spec.lua` | AES、SHA、MD5、Ladon 和请求签名 |
 | `sign_extra_spec.lua` | SM3、Simon、AES 和 X-Argus 向量 |
 | `logging_spec.lua` | 防止 Cookie、Token 和原始载荷进入日志 |
+| `progress_spec.lua` | 进度响应归一化、书架映射和主模块页码 getter |
+| `progress_sync_spec.lua` | 跨实例会话、单写队列、回读确认和退役生命周期 |
+| `main_progress_spec.lua` | FileManager/ReaderUI 交接、旧文档关闭、续读来源选择和 busy widget 归属 |
+| `settings_spec.lua` | 原始持久值、force 覆盖和跨实例上传开关 |
+| `app_progress_spec.lua` | App 进度字段规范化、可空字段和补查预算 |
+| `async_spec.lua` | 异步取消、退出清理和进度上传保留 |
 
 ## 打包验收
 
 ```bash
 python3 scripts/package.py
-unzip -Z1 dist/fanqie.koplugin-v0.0.4.zip
+unzip -Z1 dist/fanqie.koplugin-v0.0.5-beta.1.zip
 ```
 
 脚本会检查顶层目录、`_meta.lua`、`main.lua`、CRC，以及 `config.lua`、`config.local.lua`、`fanqie_device.json`、`.DS_Store` 和 `.luac` 不会进入发布包。

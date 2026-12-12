@@ -46,20 +46,40 @@ local function close_fd(fd)
     pcall(function() ffi.C.close(fd) end)
 end
 
-function Async.cancel_all(except)
-    -- cancel() removes entries from active_handles.  Snapshot the handles first
-    -- so cleanup remains deterministic on Lua versions with weak pairs order.
+local function cancel_handles(predicate, force)
+    -- cancel() removes entries from active_handles. Progress uploads are
+    -- preserved during ordinary document switches and cancelled only during
+    -- application shutdown. Snapshot the handles first so cleanup remains
+    -- deterministic on Lua versions with weak pairs order.
     local handles = {}
     for handle in pairs(active_handles) do
         handles[#handles + 1] = handle
     end
     for _, handle in ipairs(handles) do
-        if handle ~= except and handle.cancel then handle.cancel() end
+        if predicate(handle) and handle.cancel
+            and (force or handle._progress_upload ~= true) then
+            handle.cancel()
+        end
     end
 end
 
+function Async.cancel_all(except, force)
+    cancel_handles(function(handle) return handle ~= except end, force)
+end
+
+--- Cancel only tasks owned by one plugin/document instance.
+-- This is used for ordinary ReaderUI/FileManager teardown. Global quit uses
+-- cancel_all/begin_shutdown instead, so unrelated instances and their active
+-- navigation work are left alone.
+function Async.cancel_owned(owner, except, force)
+    if owner == nil then return end
+    cancel_handles(function(handle)
+        return handle ~= except and handle._owner == owner
+    end, force)
+end
+
 function Async.cancel(handle)
-    if handle and handle.cancel then
+    if type(handle) == "table" and handle.cancel then
         handle.cancel()
     end
 end
@@ -67,7 +87,7 @@ end
 function Async.begin_shutdown()
     if shutting_down then return end
     shutting_down = true
-    Async.cancel_all()
+    Async.cancel_all(nil, true)
 end
 
 function Async.is_shutting_down()
@@ -94,7 +114,10 @@ local function lua_serialize(v)
     local t = type(v)
     if t == "string" then
         return string.format("%q", v)
-    elseif t == "number" or t == "boolean" then
+    elseif t == "number" then
+        if v ~= v or v == math.huge or v == -math.huge then return "nil" end
+        return string.format("%.17g", v)
+    elseif t == "boolean" then
         return tostring(v)
     elseif t == "nil" then
         return "nil"
@@ -214,7 +237,14 @@ function Async.run(work_func, on_done, opts)
         return run_sync(work_func, on_done, delay)
     end
 
-    local handle = { pid = pid, fd = parent_read_fd, _cancelled = false }
+    local handle = {
+        pid = pid,
+        fd = parent_read_fd,
+        _cancelled = false,
+        _owner = opts.owner,
+        _kind = opts.kind,
+        _on_cancel = opts.on_cancel,
+    }
     active_handles[handle] = true
     local start_clock = os.time()
 
@@ -238,6 +268,9 @@ function Async.run(work_func, on_done, opts)
         cleanup(handle.pid, handle.fd)
         handle.pid = nil
         handle.fd = nil
+        local on_cancel = handle._on_cancel
+        handle._on_cancel = nil
+        if on_cancel then pcall(on_cancel) end
     end
 
     -- 轮询函数：每次由 UIManager:scheduleIn 在 UI 线程唤醒。

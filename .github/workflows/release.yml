@@ -81,8 +81,12 @@ jobs:
           files: |
             dist/*.zip
             dist/*.zip.sha256
+          prerelease: ${{ contains(github.event.inputs.tag || github.ref_name, '-') }}
+          make_latest: ${{ contains(github.event.inputs.tag || github.ref_name, '-') && 'false' || 'true' }}
           generate_release_notes: true
           body: |
+            ${{ contains(github.event.inputs.tag || github.ref_name, '-') && '> **Beta / 预发布版本：尚未完成 KOReader 实机验收，不是稳定版。升级前请备份现有插件、设置和阅读进度。**' || '' }}
+
             ## 安装
 
             1. 下载下方 `fanqie.koplugin-v*.zip`

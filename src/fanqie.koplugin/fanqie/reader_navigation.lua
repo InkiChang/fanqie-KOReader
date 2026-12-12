@@ -164,7 +164,11 @@ function ReaderNavigation:navigateToChapter(book, chapters, chapter_index, opts)
     end
 
     if ok_Async and Async and Async.run then
-        Async.run(work_fn, on_done, { poll_interval = 0.125, timeout = 120 })
+        Async.run(work_fn, on_done, {
+            owner = self,
+            poll_interval = 0.125,
+            timeout = 120,
+        })
     else
         -- 降级：同步执行
         local ok_sync, res = pcall(work_fn)
@@ -338,7 +342,11 @@ function ReaderNavigation:preDownloadChapters(book, chapters, current_index)
         end
 
         if ok_Async and Async and Async.run then
-            Async.run(work_fn, on_done, { poll_interval = 0.125, timeout = 90 })
+            Async.run(work_fn, on_done, {
+                owner = self,
+                poll_interval = 0.125,
+                timeout = 90,
+            })
         else
             -- 降级：同步执行
             local ok_sync, res = pcall(work_fn)
@@ -355,32 +363,26 @@ function ReaderNavigation:preDownloadChapters(book, chapters, current_index)
 end
 
 function ReaderNavigation:getCurrentPageProgress()
-    if not self.ui or not self.ui.document then return 0 end
+    if not (self.ui and self.ui.view and self.ui.view.state and self.ui.document) then return 0 end
     local doc = self.ui.document
-    local current_page = self.ui.view.state.page
-    local total_pages = doc:getPageCount()
-    if total_pages <= 0 then return 0 end
-    return current_page / total_pages
+    local total_pages = doc.getPageCount and doc:getPageCount() or nil
+    if not total_pages and doc.info then total_pages = doc.info.number_of_pages end
+    local current_page = tonumber(self.ui.view.state.page)
+    total_pages = tonumber(total_pages)
+    if not total_pages or total_pages <= 0 or not current_page or current_page < 1 then return 0 end
+    return math.min(current_page / total_pages, 1.0)
 end
 
 function ReaderNavigation:syncCurrentProgress(fraction)
-    if self._exiting or _state.single_document_mode or not self._progress_sync then return end
-    if not _state.current_book or not _state.current_chapters then return end
-    local book = _state.current_book
-    local chapters = _state.current_chapters
-    local current_idx = _state.current_chapter_index or 0
-
-    if current_idx <= 0 or current_idx > #chapters then return end
-
-    local chapter = chapters[current_idx]
-    if not chapter or not chapter.itemId then return end
-
-    require("fanqie.progress_sync").queue(self, book, chapters, current_idx,
-        fraction or self:getCurrentPageProgress())
+    if self._exiting or _state.single_document_mode then return end
+    local Sync = require("fanqie.progress_sync")
+    local binding = Sync.binding_for_plugin(self)
+    if not binding then return end
+    Sync.queue_binding(self, binding, fraction or self:getCurrentPageProgress())
 end
 
 function ReaderNavigation:retryPendingProgress()
-    require("fanqie.progress_sync").flush(self)
+    require("fanqie.progress_sync").retry(self)
 end
 
 function ReaderNavigation:onPageUpdate(pageno)

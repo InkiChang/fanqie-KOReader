@@ -2,6 +2,7 @@ local DataStorage = require("datastorage")
 local LuaSettings = require("luasettings")
 local lfs = require("libs/libkoreader-lfs")
 local H = require("fanqie.helper")
+local SettingsState = require("fanqie.settings_state")
 
 local Settings = {}
 Settings.__index = Settings
@@ -186,6 +187,7 @@ function Settings:new()
         settings_file = DataStorage:getSettingsDir() .. "/fanqie.lua",
     }
     obj.store = LuaSettings:open(obj.settings_file)
+    SettingsState.update_sync(obj.store:readSetting("sync", nil))
 
     -- Only write defaults on first run, don't flush otherwise
     if not obj.store:has("config_loaded") then
@@ -220,7 +222,33 @@ function Settings:get(key, default)
 end
 
 function Settings:set(key, value)
+    if key == "sync" then SettingsState.update_sync(value) end
     self.store:saveSetting(key, value)
+end
+
+function Settings:is_upload_enabled()
+    return SettingsState.is_upload_enabled()
+end
+
+function Settings.is_upload_enabled()
+    return SettingsState.is_upload_enabled()
+end
+
+function Settings:set_upload_enabled(enabled)
+    local sync = self:get("sync")
+    sync.upload_enabled = enabled == true
+    self:set("sync", sync)
+    self:flush()
+end
+
+function Settings:set_sync_field(name, value)
+    local sync = self:get("sync")
+    -- Other sync preferences may be edited from an older ReaderUI instance.
+    -- Preserve the process-wide opt-out instead of reviving its stale value.
+    sync.upload_enabled = SettingsState.is_upload_enabled()
+    sync[name] = value
+    self:set("sync", sync)
+    self:flush()
 end
 
 function Settings:flush()
@@ -426,8 +454,9 @@ function Settings:apply_config(config, options)
     end
     
     local apply_preferences = options.apply_preferences ~= false
-    local override_existing = options.override_existing or false
     local force = options.force or false
+    local override_existing = options.override_existing
+    if override_existing == nil then override_existing = force end
 
     -- If not forced, check config hash to avoid re-applying unchanged config
     if not force then
@@ -468,36 +497,29 @@ function Settings:apply_config(config, options)
         end
     end
     
-    if apply_preferences and H.is_tbl(config.sync) then
-        local sync = self:get("sync")
-        if override_existing then
-            for key, value in pairs(config.sync) do
-                sync[key] = value
-            end
-        else
-            for key, value in pairs(config.sync) do
-                if sync[key] == nil then
-                    sync[key] = value
-                end
+    local function merge_preference(key, configured)
+        if not H.is_tbl(configured) then return end
+        -- get() merges defaults in place, and LuaSettings may return the same
+        -- table it stored. Snapshot first so presence still reflects the raw
+        -- persisted value rather than a freshly inserted default.
+        local stored = deepcopy(self.store:readSetting(key, nil))
+        local value = self:get(key)
+        if key == "sync" then
+            value.upload_enabled = SettingsState.is_upload_enabled()
+        end
+        for name, setting in pairs(configured) do
+            -- `get` fills defaults, so inspect the raw persisted table to
+            -- distinguish a missing preference from a user's explicit value.
+            if override_existing or type(stored) ~= "table" or stored[name] == nil then
+                value[name] = setting
             end
         end
-        self:set("sync", sync)
+        self:set(key, value)
     end
-    
-    if apply_preferences and H.is_tbl(config.cache) then
-        local cache = self:get("cache")
-        if override_existing then
-            for key, value in pairs(config.cache) do
-                cache[key] = value
-            end
-        else
-            for key, value in pairs(config.cache) do
-                if cache[key] == nil then
-                    cache[key] = value
-                end
-            end
-        end
-        self:set("cache", cache)
+
+    if apply_preferences then
+        merge_preference("sync", config.sync)
+        merge_preference("cache", config.cache)
     end
     
     if apply_preferences and H.is_tbl(config.read_report) then
@@ -520,21 +542,7 @@ function Settings:apply_config(config, options)
         self:set("read_report", rr)
     end
     
-    if apply_preferences and H.is_tbl(config.shelf) then
-        local shelf = self:get("shelf")
-        if override_existing then
-            for key, value in pairs(config.shelf) do
-                shelf[key] = value
-            end
-        else
-            for key, value in pairs(config.shelf) do
-                if shelf[key] == nil then
-                    shelf[key] = value
-                end
-            end
-        end
-        self:set("shelf", shelf)
-    end
+    if apply_preferences then merge_preference("shelf", config.shelf) end
     
     -- New unified sources config (nil-only: don't overwrite user-edited values)
     if H.is_tbl(config.sources) then

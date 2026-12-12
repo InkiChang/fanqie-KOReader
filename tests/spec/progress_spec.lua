@@ -146,6 +146,16 @@ T.test("reader progress hooks leave pending uploads idle", function(t)
     local ok, err = pcall(function()
         local plugin = dofile(__FANQIE_REPO_ROOT .. "/src/fanqie.koplugin/main.lua")
         local navigation = require("fanqie.reader_navigation")
+        local getter_context = {
+            ui = { view = { state = { page = 10 } },
+                state = nil,
+                document = { getPageCount = function() return 20 end } },
+        }
+        t:eq(plugin.getCurrentPageProgress(getter_context), 0.5,
+            "main's effective getter uses the reader view page")
+        getter_context.ui.view.state.page = nil
+        t:eq(plugin.getCurrentPageProgress(getter_context), 0,
+            "missing page state cannot fabricate page one")
         state.current_book = { book_id = "123" }
         state.current_chapters = { { itemId = "chapter-8" } }
         state.current_chapter_index = 1

@@ -33,6 +33,18 @@ T.test("App progress accepts only requested novel positions and uses whole-book 
     t:ok(not pcall(App.records, { code = 1001, data = {} }, { "123" }))
 end)
 
+T.test("App progress normalizes missing and invalid nullable fields to nil or scalars", function(t)
+    local records = App.records({ code = 0, data = {
+        { book_id = "123", book_type = "0", item_id = "456",
+          progress_rate = "0.1", read_timestamp = {}, read_timestamp_ms = "nan",
+          item_progress_rate = "inf" },
+    } }, { "123" })
+    t:eq(records[1].read_timestamp, nil)
+    t:eq(records[1].read_timestamp_ms, nil)
+    t:eq(records[1].item_progress_rate, nil)
+    t:eq(records[1].read_progress, 1000)
+end)
+
 T.test("shelf supplements missing App records without overwriting web positions", function(t)
     local client = client_with_web({
         { book_id = "123", item_id = "101", read_progress = 8189 },
@@ -118,4 +130,74 @@ T.test("App lookup uses only fixed read endpoint and disables redirects", functi
     App.headers = old_headers
     t:ok(ok, tostring(result))
     t:eq(count, 1)
+end)
+
+T.test("App supplement stops at its injected deadline and keeps earlier batches", function(t)
+    local client = client_with_web({})
+    local now = 0
+    local calls = 0
+    client._progress_lookup_clock = function() return now end
+    client.fetch_app_read_progress = function(_, batch)
+        calls = calls + 1
+        now = now + 3
+        return { { book_id = batch[1], item_id = "item-" .. batch[1], read_progress = 100 } }
+    end
+    local ids = {}
+    for i = 1, 101 do ids[#ids + 1] = tostring(i) end
+    local result = client:fetch_read_progress(ids, { budget_seconds = 5 })
+    t:eq(calls, 2)
+    t:eq(#result.data, 2)
+end)
+
+T.test("whole shelf refresh reserves detail and publication time under the watchdog", function(t)
+    local client = Client:new({
+        get = function(_, _, default) return default end,
+    })
+    local now, app_calls = 0, 0
+    local shelf_timeout, web_timeout, app_timeouts, detail_timeout
+    client._shelf_refresh_clock = function() return now end
+    client.fetch_shelf_info = function(_, options)
+        shelf_timeout = options.timeout
+        now = now + 10
+        local shelf = {}
+        for index = 1, 350 do shelf[index] = { book_id = tostring(index) } end
+        return { data = { book_shelf_info = shelf } }
+    end
+    client.get_json = function(_, _, options)
+        web_timeout = options.timeout
+        now = now + 10
+        return { code = 0, data = {
+            { book_id = "1", item_id = "101", read_progress = 5000,
+              read_timestamp = 100 },
+        } }
+    end
+    client.fetch_app_read_progress = function(_, _, options)
+        app_calls = app_calls + 1
+        app_timeouts = app_timeouts or {}
+        app_timeouts[#app_timeouts + 1] = options.timeout
+        now = now + 10
+        return {}
+    end
+    client.post_json = function(_, _, _, options)
+        detail_timeout = options.timeout
+        now = now + 15
+        return { code = 0, data = { detail_list = {
+            { book_id = "1", item_id = "101",
+              real_chapter_order = 500, serial_count = 1000 },
+        } } }
+    end
+
+    local books = Bookshelf.get_shelf({ client = client }, true)
+    t:ok(now < 60, "all allowed requests must finish before the 60-second watchdog")
+    t:eq(now, 55)
+    t:eq(app_calls, 2)
+    t:ok(shelf_timeout <= 15)
+    t:ok(web_timeout <= 15)
+    for _, timeout in ipairs(app_timeouts) do t:ok(timeout <= 15) end
+    t:ok(detail_timeout <= 15)
+    t:eq(#books, 1)
+    t:eq(books[1].book_id, "1")
+    t:eq(books[1].read_chapters, 500)
+    t:eq(books[1].progress, 0.5,
+        "successful web progress survives skipped optional App batches")
 end)

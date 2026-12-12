@@ -5,6 +5,11 @@ local M = {
     current_chapters = nil,
     current_chapter_index = nil,
     current_document_path = nil,
+    current_document_book = nil,
+    current_document_chapters = nil,
+    current_document_chapter_index = nil,
+    current_document_binding = nil,
+    current_document_session = nil,
     cached_directory = nil,
     pending_progress = {},
     last_progress_report = {},
@@ -18,6 +23,9 @@ local M = {
     active_menu = nil,
     detail_dialog = nil,
     is_downloading = false,
+    -- Active user/pre-download async task. This token prevents a stale child
+    -- callback from releasing a newer task's shared download lock.
+    chapter_download_task = nil,
     last_page_number = nil,
     start_of_chapter_triggered = false,
     document_opened = false,

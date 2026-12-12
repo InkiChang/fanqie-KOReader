@@ -82,8 +82,29 @@ T.test("document close may preserve an upload while cancelling other jobs", func
     Async.run(function() end, nil, { timeout = 60 })
     Async.cancel_all(upload)
     t:eq(#calls, 2, "only the other child and pipe are cancelled")
-    Async.cancel_all()
+    Async.cancel_all(nil, true)
     t:eq(#calls, 4, "full shutdown still cancels the preserved upload")
+end)
+
+T.test("owned cleanup cancels only that instance's non-upload work", function(t)
+    calls, scheduled = {}, {}
+    local first_owner, second_owner = {}, {}
+    local upload = Async.run(function() end, nil, { owner = first_owner })
+    upload._progress_upload = true
+    local first_job = Async.run(function() end, nil, { owner = first_owner })
+    local second_job = Async.run(function() end, nil, { owner = second_owner })
+
+    Async.cancel_owned(first_owner, upload)
+    t:eq(first_job._cancelled, true)
+    t:eq(upload._cancelled, false,
+        "authorized progress upload survives ordinary close")
+    t:eq(second_job._cancelled, false,
+        "another instance's task is outside the cleanup scope")
+    t:eq(#calls, 2, "only the first owner's job is terminated and closed")
+
+    Async.cancel_all(nil, true)
+    t:eq(upload._cancelled, true)
+    t:eq(second_job._cancelled, true)
 end)
 
 T.test("async quit cleanup cancels registered child processes", function(t)

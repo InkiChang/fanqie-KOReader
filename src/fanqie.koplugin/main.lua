@@ -118,6 +118,7 @@ if not ok_state then
         current_chapters = nil,
         current_chapter_index = nil,
         current_document_path = nil,
+        current_document_binding = nil,
         cached_directory = nil,
         enable_review = false,
         current_para_reviews = {},
@@ -148,6 +149,91 @@ end
 
 local function getCurrentChapterIndex()
     return _state.current_chapter_index or 0
+end
+
+local function beginReaderNavigationTask(plugin, kind)
+    local task = { owner = plugin, kind = kind }
+    rawset(plugin, "_reader_navigation_task", task)
+    return task
+end
+
+local function readerNavigationTaskIsCurrent(plugin, task)
+    return task and rawget(plugin, "_reader_navigation_task") == task
+end
+
+local function finishReaderNavigationTask(plugin, task, opts)
+    if not readerNavigationTaskIsCurrent(plugin, task) then return false end
+    rawset(plugin, "_reader_navigation_task", nil)
+    opts = opts or {}
+    if opts.clear_start then _state.start_of_chapter_triggered = false end
+    if opts.clear_end then _state.end_of_book_jumping = false end
+    if opts.clear_navigating then _state.setChapterNavigating(false) end
+    return true
+end
+
+local function beginChapterDownloadTask(plugin, reader_task, end_of_book)
+    local task = {
+        owner = plugin,
+        reader_task = reader_task,
+        end_of_book = end_of_book == true,
+    }
+    _state.chapter_download_task = task
+    _state.is_downloading = true
+    return task
+end
+
+local function chapterDownloadTaskIsCurrent(plugin, task)
+    return task and task.owner == plugin
+        and _state.chapter_download_task == task
+end
+
+local function finishChapterDownloadTask(plugin, task)
+    if not chapterDownloadTaskIsCurrent(plugin, task) then return false end
+    _state.chapter_download_task = nil
+    _state.is_downloading = false
+    if task.end_of_book then _state.end_of_book_jumping = false end
+    return true
+end
+
+local function cancelReaderNavigationTask(plugin)
+    local task = rawget(plugin, "_reader_navigation_task")
+    if not task then return false end
+    if task.download then
+        finishChapterDownloadTask(plugin, task.download)
+    end
+    rawset(plugin, "_reader_navigation_task", nil)
+    if task.kind == "previous" then
+        _state.start_of_chapter_triggered = false
+    elseif task.kind == "end" then
+        _state.end_of_book_jumping = false
+    end
+    _state.setChapterNavigating(false)
+    plugin:closeBusy(task)
+    return true
+end
+
+local function retireObsoleteReaderNavigation()
+    local download_task = _state.chapter_download_task
+    local reader_task = download_task and download_task.reader_task
+    if not reader_task then return false end
+
+    local handle = reader_task.handle
+    if handle and not handle._cancelled and Async and Async.cancel then
+        Async.cancel(handle)
+        return true
+    end
+
+    -- Synchronous fallback/non-Async handles still own the shared lock even
+    -- without a cancellable child process. Release exactly that task.
+    local owner = reader_task.owner
+    if download_task then finishChapterDownloadTask(owner, download_task) end
+    finishReaderNavigationTask(owner, reader_task, {
+        clear_start = true,
+        clear_end = true,
+        clear_navigating = true,
+    })
+    if owner and owner.closeBusy then owner:closeBusy(reader_task) end
+    return true
 end
 
 local function getCachedChapters(self, book)
@@ -188,6 +274,9 @@ function FanQiePlugin:init()
     self.client = Client:new(self.settings)
     self._exiting = false
     self._pre_download_generation = 0
+    self._progress_lookup_generation = 0
+    self._progress_lookup_handle = nil
+    self._progress_lookup_request = nil
     if Async and Async.install_quit_cleanup then
         Async.install_quit_cleanup(UIManager)
     end
@@ -306,14 +395,18 @@ function FanQiePlugin:addToMainMenu(menu_items)
                             local chapters = _state.current_chapters
                             if not chapters or #chapters == 0 then
                                 -- 子进程获取目录，UI 线程保持响应
-                                self:showBusy(_("正在获取目录..."))
+                                local busy_task = {
+                                    owner = self,
+                                    kind = "reader_download_catalog",
+                                }
+                                self:showBusy(_("正在获取目录..."), busy_task)
                                 local client = self.client
                                 local book_id = book.book_id
                                 Async.run(function()
                                     local b = { book_id = book_id }
                                     return Content.fetch_catalog(client, b)
                                 end, function(ok_cat, result, err)
-                                    self:closeBusy()
+                                    self:closeBusy(busy_task)
                                     if not ok_cat or type(result) ~= "table" or #result == 0 then
                                         self:showInfo(_("获取目录失败"))
                                         return
@@ -322,7 +415,13 @@ function FanQiePlugin:addToMainMenu(menu_items)
                                     local Download = require("fanqie.download")
                                     Download.showOptionsDialog(self, book, result,
                                         { current_index = _state.current_chapter_index })
-                                end, { poll_interval = 0.3, timeout = 60 })
+                                end, {
+                                    owner = self,
+                                    kind = "reader_download_catalog",
+                                    on_cancel = function() self:closeBusy(busy_task) end,
+                                    poll_interval = 0.3,
+                                    timeout = 60,
+                                })
                                 return
                             end
                             local Download = require("fanqie.download")
@@ -788,14 +887,12 @@ function FanQiePlugin:getSettingsMenuItems()
         {
             text = _("上传阅读进度"),
             checked_func = function()
-                return self.settings:get("sync", {}).upload_enabled ~= false
+                return self.settings:is_upload_enabled()
             end,
             keep_menu_open = true,
             callback = function()
-                local sync = self.settings:get("sync", {})
-                sync.upload_enabled = not (sync.upload_enabled ~= false)
-                self.settings:set("sync", sync)
-                self.settings:flush()
+                self.settings:set_upload_enabled(
+                    not self.settings:is_upload_enabled())
                 self:showInfo(_("设置已保存。重新打开书籍后生效，正在发送的请求可能已提交。"))
             end,
         },
@@ -808,9 +905,8 @@ function FanQiePlugin:getSettingsMenuItems()
             keep_menu_open = true,
             callback = function()
                 local sync = self.settings:get("sync", {})
-                sync.pull_on_open = not (sync.pull_on_open ~= false)
-                self.settings:set("sync", sync)
-                self.settings:flush()
+                self.settings:set_sync_field("pull_on_open",
+                    not (sync.pull_on_open ~= false))
             end,
         },
         {
@@ -1027,14 +1123,18 @@ function FanQiePlugin:getSourceDetailMenuItems(source_id)
                 else
                     -- 立即登录（子进程执行 HTTP 登录，不阻塞 UI 线程）
                     if Client then
-                        self:showBusy(_("正在登录..."))
+                        local busy_task = {
+                            owner = self,
+                            kind = "dahuilang_login",
+                        }
+                        self:showBusy(_("正在登录..."), busy_task)
                         local settings = self.settings
                         Async.run(function()
                             local c = Client:new(settings)
                             c:dahuilang_login()
                             return true
                         end, function(ok_login, _result, err)
-                            self:closeBusy()
+                            self:closeBusy(busy_task)
                             if ok_login then
                                 UIManager:show(InfoMessage:new{
                                     text = _("大灰狼登录成功！"), timeout = 2,
@@ -1045,7 +1145,14 @@ function FanQiePlugin:getSourceDetailMenuItems(source_id)
                                 })
                             end
                             if touchmenu_instance then touchmenu_instance:updateItems() end
-                        end, { delay = 0.1, poll_interval = 0.2, timeout = 30 })
+                        end, {
+                            owner = self,
+                            kind = "dahuilang_login",
+                            on_cancel = function() self:closeBusy(busy_task) end,
+                            delay = 0.1,
+                            poll_interval = 0.2,
+                            timeout = 30,
+                        })
                     end
                 end
             end,
@@ -1277,14 +1384,18 @@ function FanQiePlugin:showDahuilangConfigDialog(touchmenu_instance)
                         if need_relogin or new_cfg.token == "" then
                             -- 立即登录（子进程执行 HTTP 登录，不阻塞 UI 线程）
                             if Client then
-                                self:showBusy(_("正在登录..."))
+                                local busy_task = {
+                                    owner = self,
+                                    kind = "dahuilang_login",
+                                }
+                                self:showBusy(_("正在登录..."), busy_task)
                                 local settings = self.settings
                                 Async.run(function()
                                     local c = Client:new(settings)
                                     c:dahuilang_login()
                                     return true
                                 end, function(ok_login, _result, err)
-                                    self:closeBusy()
+                                    self:closeBusy(busy_task)
                                     if ok_login then
                                         UIManager:show(InfoMessage:new{
                                             text = _("大灰狼登录成功！"), timeout = 2,
@@ -1295,7 +1406,14 @@ function FanQiePlugin:showDahuilangConfigDialog(touchmenu_instance)
                                         })
                                     end
                                     if touchmenu_instance then touchmenu_instance:updateItems() end
-                                end, { delay = 0.1, poll_interval = 0.2, timeout = 30 })
+                                end, {
+                                    owner = self,
+                                    kind = "dahuilang_login",
+                                    on_cancel = function() self:closeBusy(busy_task) end,
+                                    delay = 0.1,
+                                    poll_interval = 0.2,
+                                    timeout = 30,
+                                })
                             end
                         else
                             UIManager:show(InfoMessage:new{
@@ -1385,7 +1503,11 @@ function FanQiePlugin:showServerDetectionDialog(source_id, touchmenu_instance)
     end
 
     -- 持久 busy：检测期间 UI 保持响应（之前 InfoMessage timeout=1 会消失且 scheduleIn 仍阻塞 UI 线程）
-    self:showBusy(source_name .. _("正在检测服务器..."))
+    local busy_task = {
+        owner = self,
+        kind = "source_detection",
+    }
+    self:showBusy(source_name .. _("正在检测服务器..."), busy_task)
 
     -- 检测放到子进程：每条线路最多 10s 超时，N 条线路顺序探测原本会阻塞 UI 线程 N×10s
     local client = self.client
@@ -1406,7 +1528,7 @@ function FanQiePlugin:showServerDetectionDialog(source_id, touchmenu_instance)
         end
         return { results = results, available_count = available_count, total = #servers_copy }
     end, function(ok, result, err)
-        self:closeBusy()
+        self:closeBusy(busy_task)
         if not ok or type(result) ~= "table" then
             self:showError(T(_("检测失败:\n%1"), display_error(err or result)))
             return
@@ -1501,7 +1623,13 @@ function FanQiePlugin:showServerDetectionDialog(source_id, touchmenu_instance)
         }
         UIManager:show(dialog)
         dialog:onShowKeyboard()
-    end, { poll_interval = 0.3, timeout = 120 })
+    end, {
+        owner = self,
+        kind = "source_detection",
+        on_cancel = function() self:closeBusy(busy_task) end,
+        poll_interval = 0.3,
+        timeout = 120,
+    })
 end
 
 function FanQiePlugin:getLogMenuItems()
@@ -1654,7 +1782,7 @@ function FanQiePlugin:loadConfigFile(silent, force)
     if not ok or type(config) ~= "table" then return end
     
     pcall(function()
-        self.settings:apply_config(config, { apply_preferences = true, force = force })
+        self.settings:apply_config(config, { apply_preferences = true, force = force, override_existing = force })
     end)
     
     if not silent then
@@ -1904,7 +2032,7 @@ function FanQiePlugin:_preloadAllCovers(books)
             end
             -- 继续下一本（子进程已退出，无残留资源）
             UIManager:scheduleIn(0.05, function() preload_one(idx + 1) end)
-        end, { poll_interval = 0.125, timeout = 30 })
+        end, { owner = self, poll_interval = 0.125, timeout = 30 })
     end
 
     -- 延迟启动，给书架 UI 渲染让出时间
@@ -2007,14 +2135,15 @@ function FanQiePlugin:_startBookDownload(book)
     local book_id = book.book_id
     local Async_mod = Async
 
-    self:showBusy(_("正在获取目录..."))
+    local busy_task = { owner = self, kind = "book_download_catalog" }
+    self:showBusy(_("正在获取目录..."), busy_task)
 
     local function fetch_and_show()
         if Async_mod and Async_mod.run then
             Async_mod.run(function()
                 return self_ref:get_chapters(book_id)
             end, function(ok, chapters, err)
-                self_ref:closeBusy()
+                self_ref:closeBusy(busy_task)
                 if not ok or type(chapters) ~= "table" then
                     if Log then Log.error("fetch chapters failed:", log_error(err or chapters)) end
                     self_ref:showError(T(_("获取目录失败:\n%1"), display_error(err or chapters)))
@@ -2027,12 +2156,18 @@ function FanQiePlugin:_startBookDownload(book)
                 require("fanqie.download").showOptionsDialog(self_ref, book, chapters, {
                     cached_count = cached_count,
                 })
-            end, { poll_interval = 0.3, timeout = 60 })
+            end, {
+                owner = self,
+                kind = "book_download_catalog",
+                on_cancel = function() self_ref:closeBusy(busy_task) end,
+                poll_interval = 0.3,
+                timeout = 60,
+            })
         else
             local ok, chapters = pcall(function()
                 return self_ref:get_chapters(book_id)
             end)
-            self:closeBusy()
+            self:closeBusy(busy_task)
             if not ok or type(chapters) ~= "table" then
                 if Log then Log.error("fetch chapters failed:", log_error(chapters)) end
                 self:showError(T(_("获取目录失败:\n%1"), display_error(chapters)))
@@ -2062,6 +2197,8 @@ end
 
 function FanQiePlugin:showChapterListing(book, opts)
     opts = opts or {}
+    local Sync = require("fanqie.progress_sync")
+    local navigation_generation = self:cancelProgressLookup()
     local force_refresh = opts.force_refresh == true
     -- remember_page: keep the user on the same page after a refresh
     local remember_page = opts.remember_page
@@ -2223,7 +2360,8 @@ function FanQiePlugin:showChapterListing(book, opts)
         end
         return
     end
-    self:showBusy(_("正在获取目录..."))
+    local busy_task = { owner = self, kind = "chapter_listing" }
+    self:showBusy(_("正在获取目录..."), busy_task)
     local client = self.client
     local settings = self.settings
     local book_id = book.book_id
@@ -2232,7 +2370,11 @@ function FanQiePlugin:showChapterListing(book, opts)
         local b = { book_id = book_id }
         return Content.fetch_catalog(client, b)
     end, function(ok, result, err)
-        self:closeBusy()
+        self:closeBusy(busy_task)
+        if self._exiting
+            or not Sync.navigation_is_current(navigation_generation) then
+            return
+        end
         if not ok or type(result) ~= "table" then
             -- 获取失败：回退到旧缓存，不删除任何数据
             if force_refresh then
@@ -2267,7 +2409,13 @@ function FanQiePlugin:showChapterListing(book, opts)
         _state.setDirectoryCache(book_id, fetched)
 
         display_chapters(fetched)
-    end, { poll_interval = 0.3, timeout = 60 })
+    end, {
+        owner = self,
+        kind = "chapter_listing",
+        on_cancel = function() self:closeBusy(busy_task) end,
+        poll_interval = 0.3,
+        timeout = 60,
+    })
 end
 
 function FanQiePlugin:showJumpToChapter(book, chapters)
@@ -2322,6 +2470,7 @@ end
 
 function FanQiePlugin:navigateToChapter(book, chapters, chapter_index, opts)
     opts = opts or {}
+    local Sync = require("fanqie.progress_sync")
     local chapter = chapters[chapter_index]
     if not chapter then
         self:showInfo(_("章节不存在"))
@@ -2338,6 +2487,9 @@ function FanQiePlugin:navigateToChapter(book, chapters, chapter_index, opts)
         return false
     end
 
+    -- Only an accepted navigation supersedes lookup work. A rejected re-entry
+    -- must leave the running download's generation and lock intact.
+    local navigation_generation = self:cancelProgressLookup()
     _state.current_book = book
     _state.current_chapters = chapters
 
@@ -2427,23 +2579,38 @@ function FanQiePlugin:navigateToChapter(book, chapters, chapter_index, opts)
         return true
     end
 
-    _state.is_downloading = true
-    self:showBusy(T(_("正在下载: %1"), chapter.title or ""))
+    local reader_task = beginReaderNavigationTask(self, "chapter")
+    local download_task = beginChapterDownloadTask(self, reader_task)
+    reader_task.download = download_task
+    self:showBusy(T(_("正在下载: %1"), chapter.title or ""), reader_task)
 
     local b = { book_id = book.book_id, title = book.title, author = book.author }
     local client = self.client
     local settings = self.settings
+
+    local function finish_task()
+        local owns_lock = finishChapterDownloadTask(self, download_task)
+        finishReaderNavigationTask(self, reader_task, { clear_navigating = true })
+        self:closeBusy(reader_task)
+        return owns_lock
+    end
+
     -- 段评获取与章节正文下载一起在子进程执行，UI 线程仅轮询，不再卡顿
-    Async.run(function()
+    local handle = Async.run(function()
         local path, ch, para_reviews, rate_info = Content.fetch_chapter_html(client, settings, b, chapter, fetch_opts)
         return { path = path, para_reviews = para_reviews, rate_info = rate_info }
     end, function(ok, result, err)
-        self:closeBusy()
+        if self._exiting
+            or not Sync.navigation_is_current(navigation_generation)
+            or not readerNavigationTaskIsCurrent(self, reader_task)
+            or not chapterDownloadTaskIsCurrent(self, download_task) then
+            finish_task()
+            return
+        end
+        finish_task()
 
         if not ok or type(result) ~= "table" or not result.path then
             Log.error("navigateToChapter download failed:", tostring(err or result))
-            _state.is_downloading = false
-            _state.setChapterNavigating(false)
             self:showError(T(_(opts.error_message or "下载章节失败:\n%1"), display_error(err or result)))
             return
         end
@@ -2467,21 +2634,121 @@ function FanQiePlugin:navigateToChapter(book, chapters, chapter_index, opts)
 
         _state.current_chapter_index = chapter_index
         _state.pre_download_triggered = false
-        _state.is_downloading = false
         self:showReaderUI(path, chapter)
 
         if opts.after_navigate then
             UIManager:scheduleIn(1.0, opts.after_navigate)
         end
-    end, { delay = 0.1, poll_interval = 0.2, timeout = 60 })
+    end, {
+        owner = self,
+        kind = "chapter_download",
+        on_cancel = finish_task,
+        delay = 0.1,
+        poll_interval = 0.2,
+        timeout = 60,
+    })
+    reader_task.handle = handle
 
     return true
 end
 
 function FanQiePlugin:openChapter(book, chapters, chapter_index)
-    return self:navigateToChapter(book, chapters, chapter_index, {
-        error_message = "下载章节失败:\n%1",
+    local Sync = require("fanqie.progress_sync")
+    local function navigate()
+        return self:navigateToChapter(book, chapters, chapter_index, {
+            error_message = "下载章节失败:\n%1",
+        })
+    end
+
+    -- navigateToChapter owns the accepted/rejected decision. Do not advance
+    -- the shared lookup generation for a click that will be rejected by the
+    -- active download lock.
+    if _state.is_downloading then return navigate() end
+    local navigation_generation = self:cancelProgressLookup()
+
+    local upload_enabled = self.settings:get("sync", {}).upload_enabled ~= false
+    if not upload_enabled then
+        self._skip_progress_lookup_for = nil
+        Sync.revoke(self, book.book_id)
+        return navigate()
+    end
+    if self._skip_progress_lookup_for == tostring(book.book_id) then
+        self._skip_progress_lookup_for = nil
+        return navigate()
+    end
+    self._skip_progress_lookup_for = nil
+    if Sync.has_active_attempt(book.book_id) then return navigate() end
+
+    if not self:checkNetwork() then
+        Sync.begin(self, book.book_id, chapters, nil)
+        return navigate()
+    end
+
+    local request = {
+        book_id = tostring(book.book_id),
+        chapters = chapters,
+        chapter_index = chapter_index,
+        book = book,
+        plugin = self,
+        generation = navigation_generation,
+    }
+    self._progress_lookup_request = request
+    request.handle = Async.run(function()
+        local ok, records = pcall(self.client.fetch_app_read_progress,
+            self.client, { request.book_id })
+        return { ok = ok, record = ok and records[1] or nil }
+    end, function(ok, result)
+        Sync.unregister_lookup(request)
+        if self._exiting
+            or not Sync.navigation_is_current(request.generation)
+            or self._progress_lookup_request ~= request then
+            return
+        end
+        self._progress_lookup_handle = nil
+        self._progress_lookup_request = nil
+        if ok and type(result) == "table" and result.ok then
+            Sync.begin(self, request.book_id, request.chapters,
+                { ok = true, record = result.record })
+        else
+            Sync.begin(self, request.book_id, request.chapters, nil)
+            self:showInfo(_("未能核对官方进度，本次阅读暂不上传。联网后请重新打开书籍。"))
+        end
+        self:navigateToChapter(request.book, request.chapters,
+            request.chapter_index, { error_message = "下载章节失败:\n%1" })
+    end, {
+        owner = self,
+        kind = "progress_lookup",
+        on_cancel = function()
+            Sync.unregister_lookup(request)
+            if self._progress_lookup_request == request then
+                self._progress_lookup_request = nil
+                rawset(self, "_progress_lookup_handle", nil)
+            end
+        end,
+        poll_interval = 0.3,
+        timeout = 15,
     })
+    self._progress_lookup_handle = request.handle
+    Sync.register_lookup(request)
+    return true
+end
+
+function FanQiePlugin:cancelProgressLookup()
+    local Sync = require("fanqie.progress_sync")
+    local generation = Sync.begin_navigation(self)
+    self._progress_lookup_generation = generation
+    self._progress_lookup_request = nil
+    rawset(self, "_progress_lookup_handle", nil)
+    return generation
+end
+
+function FanQiePlugin:cancelProgressLookupIfOwned()
+    local Sync = require("fanqie.progress_sync")
+    local generation = Sync.cancel_navigation_if_owned(self)
+    self._progress_lookup_generation = generation
+    self._progress_lookup_request = nil
+    rawset(self, "_progress_lookup_handle", nil)
+    return generation
 end
 
 -- ===========================================================================
@@ -2712,6 +2979,7 @@ end
 
 function FanQiePlugin:showReaderUI(path, chapter, single_document)
     local ReaderUI = require("apps/reader/readerui")
+    local Sync = require("fanqie.progress_sync")
 
     -- 章节切换已完成（新文档即将加载），清除导航标志
     _state.setChapterNavigating(false)
@@ -2720,21 +2988,53 @@ function FanQiePlugin:showReaderUI(path, chapter, single_document)
     -- 否则当前页比例会被当成某一章的进度上传给番茄（reader_navigation.lua 里早退）。
     _state.single_document_mode = single_document and true or false
 
+    local document_book = _state.current_book
+    local document_chapters = _state.current_chapters
+    local document_chapter_index = _state.current_chapter_index
+    local binding = Sync.bind_document(self, path, document_book,
+        document_chapters, document_chapter_index)
+    local previous_instance = ReaderUI.instance
+
+    local function attach_document_binding()
+        local instance = ReaderUI.instance
+        local document = instance and instance.document
+        local actual = document and (document.file or document.path)
+        if binding and binding.active and instance ~= previous_instance and actual
+            and tostring(actual) == tostring(path) then
+            Sync.attach_document(binding, document)
+        end
+    end
+    local function schedule_document_attachment()
+        if UIManager and UIManager.nextTick then
+            UIManager:nextTick(attach_document_binding)
+        elseif UIManager and UIManager.scheduleIn then
+            UIManager:scheduleIn(0, attach_document_binding)
+        end
+    end
+
     local ok, err = pcall(function()
         -- 不用 switchDocument（其内部先 onClose 再 showReader，中间 forceRePaint 会闪现书架）
         -- 直接用 showReader：doShowReader 在 nextTick 中关闭旧实例并打开新实例，无闪现
         if not ReaderUI.instance then
             UIManager:broadcastEvent(Event:new("SetupShowReader"))
         end
-        ReaderUI:showReader(path, nil, true)  -- seamless=true 隐藏"打开文件"提示
+        ReaderUI:showReader(path, nil, true, nil, schedule_document_attachment)
     end)
     if not ok then
+        Sync.unbind_document(self, binding)
         Log.error("showReaderUI failed:", log_error(err))
         self:showError(T(_("打开文档失败:\n%1"), display_error(err)))
         return
     end
     _state.current_document_path = path
+    _state.current_document_book = _state.current_book
+    _state.current_document_chapters = _state.current_chapters
+    _state.current_document_chapter_index = _state.current_chapter_index
+    _state.current_document_binding = binding
+    _state.current_document_session = binding and binding.attempt or nil
     _state.document_opened = true
+
+    schedule_document_attachment()
     
     if _state.current_book then
         UIManager:scheduleIn(1.0, function()
@@ -2807,7 +3107,8 @@ function FanQiePlugin:preDownloadChapters(book, chapters, current_index)
 
     if self._exiting or current_index >= total then return end
 
-    self._pre_download_generation = (self._pre_download_generation or 0) + 1
+    self._pre_download_generation =
+        (tonumber(rawget(self, "_pre_download_generation")) or 0) + 1
     local generation = self._pre_download_generation
 
     -- 段评模式：预下载也传递 review=true；skip_cache_index 由父进程统一持久化索引
@@ -2856,17 +3157,17 @@ function FanQiePlugin:preDownloadChapters(book, chapters, current_index)
 
         Log.info("pre-download: starting download for chapter", target_idx)
         local b = { book_id = book.book_id, title = book.title, author = book.author }
-        -- 置 is_downloading：让 onEndOfBook/navigateToChapter 感知预下载进行中，
-        -- 避免与它们重复下载同一章；on_done 中先清零再调度下一章。
-        _state.is_downloading = true
+        -- 预下载与用户跳章共用下载锁，但保留独立任务令牌，避免旧回调
+        -- 在新任务开始后误清锁定状态。
+        local download_task = beginChapterDownloadTask(self, nil)
         Async.run(function()
             -- 子进程内执行：抓取正文 + 段评 + 图片下载 + 保存 HTML
             -- skip_cache_index=true，不写共享 cache_index.lua（由父进程统一持久化）
             local path, _ch, _rev, rate_info = Content.fetch_chapter_html(client, settings, b, chapter, fetch_opts)
             return { path = path, rate_info = rate_info }
         end, function(ok, result, err)
-            -- 先清零，确保调度下一章时 download_one 不会被自己卡住
-            _state.is_downloading = false
+            -- Only the task that owns the current lock may release it.
+            finishChapterDownloadTask(self, download_task)
             local path = type(result) == "table" and result.path or nil
             if ok and path then
                 -- 合并子进程记录的限流时间戳，保证后续预下载限流准确
@@ -2881,7 +3182,16 @@ function FanQiePlugin:preDownloadChapters(book, chapters, current_index)
             end
             -- 继续下一章
             UIManager:scheduleIn(0, function() download_one(offset + 1) end)
-        end, { poll_interval = 0.2, timeout = 60 })
+        end, {
+            owner = self,
+            kind = "pre_download",
+            on_cancel = function()
+                finishChapterDownloadTask(self, download_task)
+                _state.pre_downloading = false
+            end,
+            poll_interval = 0.2,
+            timeout = 60,
+        })
     end
 
     -- Delay start so user sees the current chapter first
@@ -2894,14 +3204,21 @@ end
 
 -- Get current page progress within the chapter (0.0 - 1.0)
 function FanQiePlugin:getCurrentPageProgress()
-    if self.ui and self.ui.document then
-        local doc = self.ui.document
-        if doc.info and doc.info.number_of_pages and doc.info.number_of_pages > 0 then
-            local current_page = self.ui.state and self.ui.state.page or 1
-            return math.min(current_page / doc.info.number_of_pages, 1.0)
-        end
-    end
-    return 0
+    if not (self.ui and self.ui.view and self.ui.view.state and self.ui.document) then return 0 end
+    local doc = self.ui.document
+    local total_pages = doc.getPageCount and doc:getPageCount() or nil
+    if not total_pages and doc.info then total_pages = doc.info.number_of_pages end
+    local current_page = tonumber(self.ui.view.state.page)
+    total_pages, current_page = tonumber(total_pages), current_page
+    if not total_pages or total_pages <= 0 or not current_page or current_page < 1 then return 0 end
+    return math.min(current_page / total_pages, 1.0)
+end
+
+function FanQiePlugin:getDocumentPageProgress(path)
+    if not (self.ui and self.ui.document) then return nil end
+    local current = self.ui.document.file or self.ui.document.path
+    if path and current and tostring(current) ~= tostring(path) then return nil end
+    return self:getCurrentPageProgress()
 end
 
 -- Sync reading progress to server (called on chapter end and document close)
@@ -2909,22 +3226,18 @@ end
 -- 不再阻塞界面（消除章节开始 / 每 10 页时的几秒卡顿）。
 function FanQiePlugin:syncCurrentProgress(fraction)
     if self._exiting or isSingleDocumentMode() then return end
-    if not self._progress_sync then return end
-    if not _state.current_book or not _state.current_chapters then return end
-    local idx = _state.current_chapter_index
-    if not idx or idx < 1 then return end
-    local chapter = _state.current_chapters[idx]
-    if not chapter or not chapter.itemId or not _state.current_book.book_id then
-        return
-    end
-    require("fanqie.progress_sync").queue(self, _state.current_book,
-        _state.current_chapters, idx, fraction or self:getCurrentPageProgress())
+    local Sync = require("fanqie.progress_sync")
+    local binding = Sync.binding_for_plugin(self)
+    if not binding then return end
+    local value = fraction or self:getDocumentPageProgress(binding.path)
+    if value == nil then return end
+    Sync.queue_binding(self, binding, value)
 end
 
 -- Retry pending progress reports when network is available
 -- 每条待上传进度在子进程执行，顺序处理，UI 线程不阻塞。
 function FanQiePlugin:retryPendingProgress()
-    require("fanqie.progress_sync").flush(self)
+    require("fanqie.progress_sync").retry(self)
 end
 
 function FanQiePlugin:onPageUpdate(pageno)
@@ -2980,6 +3293,8 @@ function FanQiePlugin:onFanQiePrevChapter()
         return false
     end
 
+    local Sync = require("fanqie.progress_sync")
+    local navigation_generation = self:cancelProgressLookup()
     local current_idx = getCurrentChapterIndex()
     if current_idx <= 1 then
         UIManager:show(InfoMessage:new{
@@ -3000,6 +3315,7 @@ function FanQiePlugin:onFanQiePrevChapter()
         _state.start_of_chapter_triggered = false
         return true
     end
+    local reader_task = beginReaderNavigationTask(self, "previous")
 
     local item_id = tostring(prev_chapter.itemId)
     local cached_chapters = getCachedChapters(self, book)
@@ -3013,6 +3329,15 @@ function FanQiePlugin:onFanQiePrevChapter()
 
     -- 下载完成后的跳章逻辑（缓存命中与异步下载共用）
     local function finish_prev(p)
+        if self._exiting
+            or not Sync.navigation_is_current(navigation_generation)
+            or not readerNavigationTaskIsCurrent(self, reader_task) then
+            return
+        end
+        finishReaderNavigationTask(self, reader_task, {
+            clear_start = true,
+            clear_navigating = true,
+        })
         -- 加载段评数据
         if review_enabled then
             local reviews = Content.load_para_reviews_index(self.settings, book.book_id, item_id)
@@ -3038,16 +3363,33 @@ function FanQiePlugin:onFanQiePrevChapter()
             Content.save_cache_index(self.settings, book.book_id, cached_chapters)
             path = found_path
         else
-            self:showBusy(T(_("正在下载: %1"), prev_chapter.title or ""))
+            self:showBusy(T(_("正在下载: %1"), prev_chapter.title or ""), reader_task)
             local b = { book_id = book.book_id, title = book.title, author = book.author }
             local client = self.client
             local settings = self.settings
+            local function cleanup_stale()
+                finishReaderNavigationTask(self, reader_task, {
+                    clear_start = true,
+                    clear_navigating = true,
+                })
+                self:closeBusy(reader_task)
+            end
             Async.run(function()
                 local path, _ch, _rev, rate_info = Content.fetch_chapter_html(client, settings, b, prev_chapter, fetch_opts)
                 return { path = path, rate_info = rate_info }
             end, function(ok, result, err)
-                self:closeBusy()
+                if self._exiting
+                    or not Sync.navigation_is_current(navigation_generation)
+                    or not readerNavigationTaskIsCurrent(self, reader_task) then
+                    cleanup_stale()
+                    return
+                end
+                self:closeBusy(reader_task)
                 if not ok or type(result) ~= "table" or not result.path then
+                    finishReaderNavigationTask(self, reader_task, {
+                        clear_start = true,
+                        clear_navigating = true,
+                    })
                     Log.error("onFanQiePrevChapter download failed:", tostring(err or result))
                     _state.start_of_chapter_triggered = false
                     _state.setChapterNavigating(false)
@@ -3060,7 +3402,14 @@ function FanQiePlugin:onFanQiePrevChapter()
                 cc[item_id] = result.path
                 Content.save_cache_index(settings, book.book_id, cc)
                 finish_prev(result.path)
-            end, { delay = 0.1, poll_interval = 0.2, timeout = 60 })
+            end, {
+                owner = self,
+                kind = "previous_chapter",
+                on_cancel = cleanup_stale,
+                delay = 0.1,
+                poll_interval = 0.2,
+                timeout = 60,
+            })
             return true  -- 异步下载，完成后跳章
         end
     end
@@ -3091,6 +3440,8 @@ function FanQiePlugin:onEndOfBook()
     local current_idx = getCurrentChapterIndex()
     local chapters = _state.current_chapters
     local book = _state.current_book
+    local Sync = require("fanqie.progress_sync")
+    local navigation_generation = self:cancelProgressLookup()
 
     self:syncCurrentProgress(1)
 
@@ -3108,6 +3459,7 @@ function FanQiePlugin:onEndOfBook()
     if not next_chapter then
         return true
     end
+    local reader_task = beginReaderNavigationTask(self, "end")
 
     -- 下一章切换：段评获取与正文下载在子进程执行，UI 线程保持响应。
     -- busy 对话框期间界面不冻结；事件返回 true 使文档保持打开，
@@ -3120,6 +3472,19 @@ function FanQiePlugin:onEndOfBook()
 
     -- 下载完成后的跳章逻辑（缓存命中与异步下载共用）
     local function finish_next(p)
+        if self._exiting
+            or not Sync.navigation_is_current(navigation_generation)
+            or not readerNavigationTaskIsCurrent(self, reader_task) then
+            return
+        end
+        if reader_task.download then
+            finishChapterDownloadTask(self, reader_task.download)
+        end
+        finishReaderNavigationTask(self, reader_task, {
+            clear_end = true,
+            clear_navigating = true,
+        })
+        self:closeBusy(reader_task)
         -- 加载段评数据
         if review_enabled then
             local reviews = Content.load_para_reviews_index(self.settings, book.book_id, item_id)
@@ -3167,26 +3532,40 @@ function FanQiePlugin:onEndOfBook()
 
     -- showBusy 幂等包装：等待路径可能已显示 busy，避免重复 show 泄漏对话框
     local function ensure_busy(text)
-        if not self._busy_msg then
-            self:showBusy(text)
+        if not self:hasBusy(reader_task) then
+            self:showBusy(text, reader_task)
         end
     end
 
     -- 启动下载：同时置 is_downloading，让预下载 download_one 检测后延后重试，
     -- 避免与预下载争用同一书源限流配额 / 争写缓存索引。
     local function start_download()
-        _state.is_downloading = true
+        local download_task = beginChapterDownloadTask(self, reader_task, true)
+        reader_task.download = download_task
         ensure_busy(T(_("正在下载: %1"), next_chapter.title or ""))
+        local function cleanup_stale()
+            if finishChapterDownloadTask(self, download_task) then
+                finishReaderNavigationTask(self, reader_task, {
+                    clear_end = true,
+                    clear_navigating = true,
+                })
+                self:closeBusy(reader_task)
+            end
+        end
         Async.run(function()
             local path, _ch, _rev, rate_info = Content.fetch_chapter_html(client, settings, b, next_chapter, fetch_opts)
             return { path = path, rate_info = rate_info }
         end, function(ok, result, err)
-            self:closeBusy()
+            if self._exiting
+                or not Sync.navigation_is_current(navigation_generation)
+                or not readerNavigationTaskIsCurrent(self, reader_task)
+                or not chapterDownloadTaskIsCurrent(self, download_task) then
+                cleanup_stale()
+                return
+            end
             if not ok or type(result) ~= "table" or not result.path then
                 Log.error("onEndOfBook download failed:", tostring(err or result))
-                _state.is_downloading = false
-                _state.end_of_book_jumping = false
-                _state.setChapterNavigating(false)
+                cleanup_stale()
                 self:showError(T(_("加载下一章失败:\n%1"), display_error(err or result)))
                 return
             end
@@ -3195,10 +3574,15 @@ function FanQiePlugin:onEndOfBook()
             local cc = getCachedChapters(self, book)
             cc[item_id] = result.path
             Content.save_cache_index(settings, book.book_id, cc)
-            _state.is_downloading = false
-            _state.end_of_book_jumping = false
             finish_next(result.path)
-        end, { delay = 0.1, poll_interval = 0.2, timeout = 60 })
+        end, {
+            owner = self,
+            kind = "end_of_book_download",
+            on_cancel = cleanup_stale,
+            delay = 0.1,
+            poll_interval = 0.2,
+            timeout = 60,
+        })
     end
 
     -- 若预下载正在进行（is_downloading=true），先等待其完成再决定是否需要自己下载：
@@ -3208,11 +3592,19 @@ function FanQiePlugin:onEndOfBook()
         ensure_busy(T(_("正在准备: %1"), next_chapter.title or ""))
         local waits = 0
         local function wait_then_download()
+            if self._exiting
+                or not Sync.navigation_is_current(navigation_generation)
+                or not readerNavigationTaskIsCurrent(self, reader_task) then
+                finishReaderNavigationTask(self, reader_task, {
+                    clear_end = true,
+                    clear_navigating = true,
+                })
+                self:closeBusy(reader_task)
+                return
+            end
             -- 优先查缓存：预下载可能已缓存本章
             local p = resolve_cached_path()
             if p then
-                self:closeBusy()
-                _state.end_of_book_jumping = false
                 finish_next(p)
                 return
             end
@@ -3238,22 +3630,39 @@ function FanQiePlugin:onEndOfBook()
 end
 
 function FanQiePlugin:onCloseDocument()
-    if not self:isCurrentDocFanqie() then
-        return
-    end
-    self._pre_download_generation = (self._pre_download_generation or 0) + 1
+    local document = self.ui and self.ui.document
+    local doc_path = document and (document.file or document.path) or nil
+    if not doc_path or not tostring(doc_path):lower():find("/fanqie/", 1, true) then return end
+    doc_path = tostring(doc_path)
+    self._pre_download_generation =
+        (tonumber(rawget(self, "_pre_download_generation")) or 0) + 1
     _state.pre_download_triggered = false
-    -- 单文档模式：整书 EPUB 的"当前页"不属于任何一章，按章回传会把进度写坏
-    if not self._exiting and not isSingleDocumentMode()
+    -- Use the identity captured when this document was displayed.  Navigation
+    -- may already have installed a new book in shared state by the time the old
+    -- ReaderUI close callback arrives.
+    local Sync = require("fanqie.progress_sync")
+    local binding = Sync.binding_for_plugin(self, doc_path)
+    if binding and not self._exiting and not isSingleDocumentMode()
         and self.settings:get("sync", {}).upload_on_close ~= false then
-        self:syncCurrentProgress()
+        local value = self:getDocumentPageProgress(doc_path)
+        if value ~= nil then Sync.queue_binding(self, binding, value) end
     end
-    _state.current_document_path = nil
-    _state.setTocMenuOpen(false)
-    _state.pre_download_triggered = false
-    _state.last_page_number = nil
-    _state.document_opened = false
-    _state.setChapterNavigating(false)
+    Sync.unbind_document(self, binding)
+    -- A late close callback for an old document must not clear the new one,
+    -- even when both ReaderUI instances display the same path.
+    if _state.current_document_binding == binding then
+        _state.current_document_path = nil
+        _state.current_document_book = nil
+        _state.current_document_chapters = nil
+        _state.current_document_chapter_index = nil
+        _state.current_document_binding = nil
+        _state.current_document_session = nil
+        _state.setTocMenuOpen(false)
+        _state.pre_download_triggered = false
+        _state.last_page_number = nil
+        _state.document_opened = false
+        _state.setChapterNavigating(false)
+    end
 end
 
 function FanQiePlugin:_closeMenus()
@@ -3274,12 +3683,17 @@ end
 
 function FanQiePlugin:onClose()
     -- A document/UI close can be part of ordinary navigation (for example,
-    -- returning to the file manager).  Cancel current work and invalidate its
-    -- callbacks, but keep Async reusable until the actual quit/power event.
+    -- returning to the file manager). Invalidate this instance's work, but
+    -- never cancel another FileManager/ReaderUI instance's active tasks.
     self._pre_download_generation = (self._pre_download_generation or 0) + 1
+    self:cancelProgressLookupIfOwned()
+    cancelReaderNavigationTask(self)
     _state.pre_download_triggered = false
     _state.pre_downloading = false
-    if Async and Async.cancel_all then Async.cancel_all(self._progress_upload_handle) end
+    if Async and Async.cancel_owned then
+        Async.cancel_owned(self, self._progress_upload_handle)
+    end
+    self:closeAllBusy()
     self:_closeMenus()
 end
 
@@ -3287,15 +3701,20 @@ function FanQiePlugin:onExit()
     if self._exiting then return end
     self._exiting = true
     self._pre_download_generation = (self._pre_download_generation or 0) + 1
+    require("fanqie.progress_sync").cancel_all_navigation()
+    cancelReaderNavigationTask(self)
+    self._progress_lookup_request = nil
+    rawset(self, "_progress_lookup_handle", nil)
     _state.pre_download_triggered = false
     _state.pre_downloading = false
     if Async then
         if Async.begin_shutdown then
             Async.begin_shutdown()
         elseif Async.cancel_all then
-            Async.cancel_all()
+            Async.cancel_all(nil, true)
         end
     end
+    self:closeAllBusy()
 end
 
 function FanQiePlugin:onRestart()
@@ -3315,6 +3734,12 @@ function FanQiePlugin:onReboot()
 end
 
 function FanQiePlugin:onCloseWidget()
+    self:cancelProgressLookupIfOwned()
+    cancelReaderNavigationTask(self)
+    if Async and Async.cancel_owned then
+        Async.cancel_owned(self, self._progress_upload_handle)
+    end
+    self:closeAllBusy()
     self:_closeMenus()
 end
 
@@ -3685,6 +4110,8 @@ end
 -- 用缓存目录进入阅读（离线模式或网络获取失败时的回退路径）
 function FanQiePlugin:_openBookWithCache(book, cached_chapters)
     if not cached_chapters or #cached_chapters == 0 then return end
+    require("fanqie.progress_sync").begin(self, book.book_id, cached_chapters, nil)
+    self._skip_progress_lookup_for = tostring(book.book_id)
     UIManager:scheduleIn(0.1, function()
         getCachedChapters(self, book)
     end)
@@ -3720,64 +4147,157 @@ function FanQiePlugin:_openBookWithCache(book, cached_chapters)
     self:openChapter(book, cached_chapters, start_index)
 end
 
+local function progress_timestamp(record)
+    if type(record) ~= "table" then return nil end
+    local seconds = tonumber(record.read_timestamp)
+    local millis = tonumber(record.read_timestamp_ms)
+    if seconds and millis then return math.max(seconds * 1000, millis) end
+    if seconds then return seconds * 1000 end
+    if millis then return millis end
+end
+
+function FanQiePlugin:resolveOpeningProgress(app_snapshot, web_progress, pull_progress, book_id)
+    if not pull_progress then return nil end
+    local app_record = app_snapshot and app_snapshot.ok and app_snapshot.record or nil
+    local wanted = book_id and tostring(book_id)
+        or (app_record and app_record.book_id and tostring(app_record.book_id))
+    if app_record and wanted and app_record.book_id
+        and tostring(app_record.book_id) ~= wanted then
+        app_record = nil
+    end
+    local web_record
+    for _, record in ipairs(Progress.records(web_progress or {})) do
+        if Progress.item_id(record)
+            and (not wanted or tostring(Progress.book_id(record)) == wanted) then
+            web_record = record
+            break
+        end
+    end
+
+    local selected = app_record
+    if web_record then
+        local app_time = progress_timestamp(app_record)
+        local web_time = progress_timestamp(web_record)
+        if not selected or (app_time and web_time and web_time > app_time) then
+            selected = web_record
+        end
+    end
+    if not selected or not Progress.item_id(selected) then return nil end
+    return { code = 0, data = { selected } }
+end
+
 function FanQiePlugin:openBook(book)
-    self._progress_sync = nil
+    -- Sessions live in progress_sync's shared coordinator; do not clear another
+    -- ReaderUI/FileManager instance's in-flight upload here.
     if not self.patches_ok then
         Patches.install()
         self.patches_ok = true
     end
-    _state.current_book = book
+    local Sync = require("fanqie.progress_sync")
 
     -- 先尝试目录缓存（本地 IO，不阻塞）
     local cached_chapters = Content.load_catalog_cache(self.settings, book.book_id)
     local has_cache = cached_chapters and #cached_chapters > 0
+    local network_available = self:checkNetwork()
 
-    -- 无缓存 + 无网络：提示用户联网
-    if not has_cache and not self:checkNetwork() then
+    -- 无缓存 + 无网络：这次选择无法受理，不能使仍在执行的旧导航失效。
+    if not has_cache and not network_available then
         return
     end
 
+    -- From this point the new book selection is accepted. Supersede the shared
+    -- lookup generation exactly once; rejected offline opens stay harmless.
+    local navigation_generation = self:cancelProgressLookup()
+    _state.current_book = book
+
+    local function navigateWhenDownloadLockIsFree(run)
+        retireObsoleteReaderNavigation()
+        if not _state.is_downloading then
+            run()
+            return
+        end
+
+        local waits = 0
+        local function retry()
+            if self._exiting
+                or not Sync.navigation_is_current(navigation_generation) then
+                return
+            end
+            if _state.is_downloading then
+                waits = waits + 1
+                if waits > 300 then
+                    self:showInfo(_("下载仍在进行，稍后请重新打开书籍"))
+                    return
+                end
+                UIManager:scheduleIn(0.2, retry)
+                return
+            end
+            run()
+        end
+        retry()
+    end
+
     -- 有缓存 + 无网络：离线模式，直接用缓存打开，跳过云端进度同步
-    if has_cache and not self:checkNetwork() then
+    if has_cache and not network_available then
         if Log then Log.info("openBook: offline mode, using cached chapters") end
-        self:_openBookWithCache(book, cached_chapters)
+        navigateWhenDownloadLockIsFree(function()
+            self:_openBookWithCache(book, cached_chapters)
+        end)
         return
     end
 
     -- 有网络（无论是否有缓存）：子进程获取目录（缓存未命中时）+ 阅读进度
-    self:showBusy(_("正在获取目录..."))
+    local busy_task = {
+        owner = self,
+        kind = "open_book",
+        generation = navigation_generation,
+    }
+    self:showBusy(_("正在获取目录..."), busy_task)
     local client = self.client
     local settings = self.settings
     local book_id = book.book_id
-    local pull_progress = settings:get("sync", {}).pull_on_open ~= false
+    local sync_settings = settings:get("sync", {})
+    local pull_progress = sync_settings.pull_on_open ~= false
+    local upload_enabled = sync_settings.upload_enabled ~= false
 
-    Async.run(function()
+    busy_task.handle = Async.run(function()
         -- 子进程：始终拉取最新目录（有缓存也刷新，获取新章节）；按设置拉取阅读进度
         local b = { book_id = book_id }
         local fetched = Content.fetch_catalog(client, b)
-        local progress = nil
         local sync_snapshot = nil
-        if settings:get("sync", {}).upload_enabled ~= false then
+        if upload_enabled or pull_progress then
             local ok_s, records = pcall(client.fetch_app_read_progress, client, { tostring(book_id) })
             if ok_s then sync_snapshot = { ok = true, record = records[1] } end
         end
+        local web_progress = nil
         if pull_progress then
-            if sync_snapshot then
-                progress = { code = 0, data = sync_snapshot.record and { sync_snapshot.record } or {} }
-            else
-                local ok_p, p = pcall(function() return client:fetch_read_progress({ book_id }) end)
-                if ok_p then progress = p end
-            end
+            local ok_p, result = pcall(function()
+                return client:fetch_read_progress({ book_id }, { supplement_app = false })
+            end)
+            if ok_p then web_progress = result end
         end
         -- 多值打包成 table（Async.run work_func 只能返回单值）
-        return { chapters = fetched, progress = progress, sync_snapshot = sync_snapshot }
+        return {
+            chapters = fetched,
+            app_snapshot = sync_snapshot,
+            web_progress = web_progress,
+        }
     end, function(ok, result, err)
-        self:closeBusy()
+        -- Each openBook request owns a distinct widget. Close it even when the
+        -- navigation generation is stale so a late request cannot leak a
+        -- dialog or affect the newer request's busy state.
+        self:closeBusy(busy_task)
+        if self._exiting
+            or not Sync.navigation_is_current(navigation_generation) then
+            return
+        end
         if not ok or type(result) ~= "table" then
             -- 获取失败：有缓存则回退到缓存进入阅读
             if has_cache then
                 if Log then Log.warn("openBook: fetch failed, fallback to cached chapters") end
-                self:_openBookWithCache(book, cached_chapters)
+                navigateWhenDownloadLockIsFree(function()
+                    self:_openBookWithCache(book, cached_chapters)
+                end)
                 return
             end
             self:showError(T(_("获取目录失败:\n%1"), display_error(err or result)))
@@ -3790,7 +4310,9 @@ function FanQiePlugin:openBook(book)
             -- 新目录为空（可能 cookie 过期）：有缓存则回退
             if has_cache then
                 if Log then Log.warn("openBook: fetched empty chapters, fallback to cache") end
-                self:_openBookWithCache(book, cached_chapters)
+                navigateWhenDownloadLockIsFree(function()
+                    self:_openBookWithCache(book, cached_chapters)
+                end)
                 return
             end
             self:showInfo(_("未获取到章节"))
@@ -3807,15 +4329,21 @@ function FanQiePlugin:openBook(book)
             getCachedChapters(self, book)
         end)
 
-        require("fanqie.progress_sync").begin(self, book_id, chapters, result.sync_snapshot)
-        if settings:get("sync", {}).upload_enabled ~= false and not result.sync_snapshot then
+        if upload_enabled then
+            Sync.begin(self, book_id, chapters, result.app_snapshot)
+        else
+            Sync.begin(self, book_id, chapters, nil)
+        end
+        if upload_enabled and (not result.app_snapshot or result.app_snapshot.ok ~= true) then
             self:showInfo(_("未能核对官方进度，本次阅读暂不上传。联网后请重新打开书籍。"))
         end
         -- 从云端进度中找到起始章节
         local start_index = 1
         local progress_matched = false
-        if result.progress and Progress then
-            for _, item in ipairs(Progress.records(result.progress)) do
+        local selected_progress = self:resolveOpeningProgress(
+            result.app_snapshot, result.web_progress, pull_progress, book_id)
+        if selected_progress and Progress then
+            for _, item in ipairs(Progress.records(selected_progress)) do
                 if tostring(Progress.book_id(item)) == tostring(book_id) then
                     local target_item_id = Progress.item_id(item)
                     if target_item_id then
@@ -3850,26 +4378,105 @@ function FanQiePlugin:openBook(book)
             start_index = 1
         end
 
-        -- 缓存里的章节够多时打开组装好的整书 EPUB；否则（或组装失败）走逐章 HTML
-        if self:tryOpenWholeBookEpub(book, chapters, start_index) then return end
-        self:openChapter(book, chapters, start_index)
-    end, { poll_interval = 0.3, timeout = 60 })
+        navigateWhenDownloadLockIsFree(function()
+            self._skip_progress_lookup_for = tostring(book_id)
+            -- 缓存里的章节够多时打开组装好的整书 EPUB；否则（或组装失败）走逐章 HTML
+            if self:tryOpenWholeBookEpub(book, chapters, start_index) then return end
+            -- openBook already attempted the authoritative lookup, including the
+            -- failed/offline-capability case. Enter the common reader path without
+            -- issuing the same App request a second time.
+            self:openChapter(book, chapters, start_index)
+        end)
+    end, {
+        owner = self,
+        kind = "open_book",
+        on_cancel = function()
+            self:closeBusy(busy_task)
+        end,
+        poll_interval = 0.3,
+        timeout = 60,
+    })
 end
 
 -- ===========================================================================
 -- UI helpers
 -- ===========================================================================
 
-function FanQiePlugin:showBusy(text)
-    self._busy_msg = InfoMessage:new{ text = text, norefresh = true }
-    UIManager:show(self._busy_msg)
-    UIManager:forceRePaint()
+local function busyWidgetRegistry(plugin)
+    local widgets = rawget(plugin, "_busy_widgets")
+    if type(widgets) ~= "table" then
+        widgets = {}
+        rawset(plugin, "_busy_widgets", widgets)
+    end
+    local order = rawget(plugin, "_busy_widget_order")
+    if type(order) ~= "table" then
+        order = {}
+        rawset(plugin, "_busy_widget_order", order)
+    end
+    return widgets, order
 end
 
-function FanQiePlugin:closeBusy()
-    if self._busy_msg then
-        UIManager:close(self._busy_msg)
-        self._busy_msg = nil
+local LEGACY_BUSY_OWNER = {}
+
+local function latestBusyWidget(widgets, order)
+    for index = #order, 1, -1 do
+        local owner = order[index]
+        local widget = widgets[owner]
+        if widget then return widget end
+        table.remove(order, index)
+    end
+end
+
+function FanQiePlugin:hasBusy(owner)
+    if owner == nil then owner = LEGACY_BUSY_OWNER end
+    local widgets = rawget(self, "_busy_widgets")
+    return type(widgets) == "table" and widgets[owner] ~= nil
+end
+
+function FanQiePlugin:showBusy(text, owner)
+    if owner == nil then owner = LEGACY_BUSY_OWNER end
+    self:closeBusy(owner)
+
+    local widgets, order = busyWidgetRegistry(self)
+    local widget = InfoMessage:new{ text = text, norefresh = true }
+    rawset(widget, "_fanqie_busy_owner", owner)
+    widgets[owner] = widget
+    order[#order + 1] = owner
+    self._busy_msg = widget
+    UIManager:show(widget)
+    UIManager:forceRePaint()
+    return widget
+end
+
+function FanQiePlugin:closeBusy(owner)
+    if owner == nil then owner = LEGACY_BUSY_OWNER end
+    local widgets, order = busyWidgetRegistry(self)
+    local widget = widgets[owner]
+    widgets[owner] = nil
+    for index = #order, 1, -1 do
+        if order[index] == owner then table.remove(order, index) end
+    end
+    if not widget then return end
+    UIManager:close(widget)
+    if self._busy_msg == widget then
+        self._busy_msg = latestBusyWidget(widgets, order)
+    end
+end
+
+function FanQiePlugin:closeAllBusy()
+    local widgets, order = busyWidgetRegistry(self)
+    local pending = {}
+    for _, owner in ipairs(order) do
+        if widgets[owner] then
+            pending[#pending + 1] = widgets[owner]
+            widgets[owner] = nil
+        end
+    end
+    for owner in pairs(widgets) do widgets[owner] = nil end
+    for index = #order, 1, -1 do order[index] = nil end
+    self._busy_msg = nil
+    for _, widget in ipairs(pending) do
+        UIManager:close(widget)
     end
 end
 

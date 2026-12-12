@@ -47,13 +47,26 @@ function M.records(result, book_ids)
             and tonumber(record.book_type) == 0 and decimal_id(record.item_id) then
             local ratio = tonumber(record.progress_rate)
             if not ratio or ratio ~= ratio or ratio < 0 or ratio > 1 then ratio = nil end
+            local function scalar(value)
+                if type(value) == "number" then
+                    if value ~= value or value == math.huge or value == -math.huge then return nil end
+                    return value
+                end
+                if type(value) == "string" and value ~= "" then
+                    local parsed = tonumber(value)
+                    if parsed and parsed == parsed and parsed ~= math.huge and parsed ~= -math.huge then
+                        return parsed
+                    end
+                end
+                return nil
+            end
             out[#out + 1] = {
-                book_id = record.book_id,
-                item_id = record.item_id,
+                book_id = tostring(record.book_id),
+                item_id = tostring(record.item_id),
                 read_progress = ratio and math.floor(ratio * 10000 + 0.5) or nil,
-                read_timestamp = record.read_timestamp,
-                read_timestamp_ms = record.read_timestamp_ms,
-                item_progress_rate = record.item_progress_rate,
+                read_timestamp = scalar(record.read_timestamp),
+                read_timestamp_ms = scalar(record.read_timestamp_ms),
+                item_progress_rate = scalar(record.item_progress_rate),
                 progress_source = "app_batch",
             }
         end

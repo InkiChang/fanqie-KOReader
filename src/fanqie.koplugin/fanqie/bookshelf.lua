@@ -26,6 +26,7 @@ local Progress = require("fanqie.progress")
 --   - SHELF_CACHE（client.lua）：fetch_shelf_detail 内部短缓存，按 cookie_hash 做 key，
 --     10 分钟 TTL，避免短时间内重复网络请求
 local SHELF_MEM_CACHE = nil
+local SHELF_REFRESH_BUDGET_SECONDS = 55
 
 local function log_error(err)
     local text = tostring(err):gsub("[%c]+", " ")
@@ -208,13 +209,17 @@ function Bookshelf:showBookshelf(opts)
             self:showBookList(cached_shelf)
             -- 后台异步刷新
             if self:checkNetwork() then
-                self:showBusy(_("正在刷新书架..."))
+                local busy_task = {
+                    owner = self,
+                    kind = "bookshelf_refresh",
+                }
+                self:showBusy(_("正在刷新书架..."), busy_task)
                 local plugin = self
                 if ok_Async and Async then
                     Async.run(function()
                         return plugin:get_shelf()
                     end, function(ok, result, err)
-                        plugin:closeBusy()
+                        plugin:closeBusy(busy_task)
                         if ok and type(result) == "table" and #result > 0 then
                             save_shelf_cache(plugin.settings, result)
                             do_sort(result)
@@ -222,7 +227,13 @@ function Bookshelf:showBookshelf(opts)
                         elseif not ok and type(err) == "table" and err.auth_expired then
                             plugin:showInfo(_("书架已刷新，但官方阅读进度接口要求重新登录\n请重新扫码登录后再刷新书架"))
                         end
-                    end, { poll_interval = 0.3, timeout = 60 })
+                    end, {
+                        owner = plugin,
+                        kind = "bookshelf_refresh",
+                        on_cancel = function() plugin:closeBusy(busy_task) end,
+                        poll_interval = 0.3,
+                        timeout = 60,
+                    })
                 end
             end
             return
@@ -240,14 +251,20 @@ function Bookshelf:showBookshelf(opts)
         return
     end
 
-    self:showBusy(force_refresh and _("正在刷新书架...") or _("正在获取书架..."))
+    local busy_task = {
+        owner = self,
+        kind = force_refresh and "bookshelf_refresh" or "bookshelf_fetch",
+    }
+    self:showBusy(
+        force_refresh and _("正在刷新书架...") or _("正在获取书架..."),
+        busy_task)
     local plugin = self
     if ok_Async and Async then
         Async.run(function()
             -- force_refresh=true 跳过 client 内存缓存，从网络获取
             return plugin:get_shelf(force_refresh)
         end, function(ok, result, err)
-            plugin:closeBusy()
+            plugin:closeBusy(busy_task)
             if not ok or type(result) ~= "table" then
                 if Log then Log.error("fetch shelf failed:", log_error(err or result)) end
                 -- 获取失败：回退到旧缓存，不删除任何数据
@@ -276,13 +293,19 @@ function Bookshelf:showBookshelf(opts)
             save_shelf_cache(plugin.settings, result)
             do_sort(result)
             plugin:showBookList(result)
-        end, { poll_interval = 0.3, timeout = 60 })
+        end, {
+            owner = plugin,
+            kind = busy_task.kind,
+            on_cancel = function() plugin:closeBusy(busy_task) end,
+            poll_interval = 0.3,
+            timeout = 60,
+        })
     else
         -- Async 模块不可用时降级为同步
         local ok, result = pcall(function()
             return self:get_shelf()
         end)
-        self:closeBusy()
+        self:closeBusy(busy_task)
         if not ok then
             if Log then Log.error("fetch shelf failed:", log_error(result)) end
             self:showError(T(_("获取书架失败:\n%1"), display_error(result)))
@@ -300,9 +323,18 @@ function Bookshelf:showBookshelf(opts)
     end
 end
 
-function Bookshelf:get_shelf(force_refresh)
+function Bookshelf:get_shelf(force_refresh, options)
     if Log then Log.debug("fetching shelf from API" .. (force_refresh and " (force refresh)" or "")) end
-    local result = self.client:fetch_shelf_detail(force_refresh)
+    options = options or {}
+    local refresh_options = {}
+    for key, value in pairs(options) do refresh_options[key] = value end
+    local clock = refresh_options.clock or self.client._shelf_refresh_clock
+        or self.client._progress_lookup_clock or os.time
+    refresh_options.clock = clock
+    refresh_options.deadline = tonumber(refresh_options.deadline)
+        or (clock() + (tonumber(refresh_options.budget_seconds)
+            or SHELF_REFRESH_BUDGET_SECONDS))
+    local result = self.client:fetch_shelf_detail(force_refresh, refresh_options)
     
     local books = {}
     local shelf = nil
@@ -420,23 +452,33 @@ function Bookshelf:showBookDetail(book)
     local settings = self.settings
     local Async_mod = Async
 
-    local function fetch_chapters_async(callback)
+    local function fetch_chapters_async(callback, busy_task)
         if ok_Async and Async_mod then
             Async_mod.run(function()
                 return self_ref:get_chapters(book_id)
             end, function(ok, result, err)
                 if not ok or type(result) ~= "table" then
+                    if busy_task then self_ref:closeBusy(busy_task) end
                     if Log then Log.error("fetch chapters failed:", log_error(err or result)) end
                     self_ref:showError(T(_("获取目录失败:\n%1"), display_error(err or result)))
                     return
                 end
                 callback(result)
-            end, { poll_interval = 0.3, timeout = 60 })
+            end, {
+                owner = self_ref,
+                kind = busy_task and busy_task.kind or "bookshelf_catalog",
+                on_cancel = busy_task and function()
+                    self_ref:closeBusy(busy_task)
+                end or nil,
+                poll_interval = 0.3,
+                timeout = 60,
+            })
         else
             local ok, result = pcall(function()
                 return self_ref:get_chapters(book_id)
             end)
             if not ok or type(result) ~= "table" then
+                if busy_task then self_ref:closeBusy(busy_task) end
                 if Log then Log.error("fetch chapters failed:", log_error(result)) end
                 self_ref:showError(T(_("获取目录失败:\n%1"), display_error(result)))
                 return
@@ -464,25 +506,33 @@ function Bookshelf:showBookDetail(book)
             text = _("下载"),
             callback = function()
                 UIManager:close(self.book_detail_menu)
-                self:showBusy(_("正在获取目录..."))
+                local busy_task = {
+                    owner = self,
+                    kind = "bookshelf_download_catalog",
+                }
+                self:showBusy(_("正在获取目录..."), busy_task)
                 fetch_chapters_async(function(chapters)
-                    self_ref:closeBusy()
+                    self_ref:closeBusy(busy_task)
                     require("fanqie.download").showOptionsDialog(self_ref, book, chapters)
-                end)
+                end, busy_task)
             end,
         },
         {
             text = _("刷新进度"),
             callback = function()
                 UIManager:close(self.book_detail_menu)
-                self:showBusy(_("正在刷新进度..."))
+                local busy_task = {
+                    owner = self,
+                    kind = "bookshelf_progress_refresh",
+                }
+                self:showBusy(_("正在刷新进度..."), busy_task)
                 fetch_chapters_async(function()
                     -- 复用 get_shelf 异步
                     if ok_Async and Async_mod then
                         Async_mod.run(function()
                             return self_ref:get_shelf(true)
                         end, function(ok, books, err)
-                            self_ref:closeBusy()
+                            self_ref:closeBusy(busy_task)
                             if ok and type(books) == "table" and #books > 0 then
                                 for _, b in ipairs(books) do
                                     if b.book_id == book_id then
@@ -493,12 +543,20 @@ function Bookshelf:showBookDetail(book)
                             else
                                 self_ref:showError(T(_("刷新失败:\n%1"), display_error(err or books)))
                             end
-                        end, { poll_interval = 0.3, timeout = 60 })
+                        end, {
+                            owner = self_ref,
+                            kind = "bookshelf_progress_refresh",
+                            on_cancel = function()
+                                self_ref:closeBusy(busy_task)
+                            end,
+                            poll_interval = 0.3,
+                            timeout = 60,
+                        })
                     else
                         local ok, books = pcall(function()
                             return self_ref:get_shelf(true)
                         end)
-                        self_ref:closeBusy()
+                        self_ref:closeBusy(busy_task)
                         if ok and type(books) == "table" and #books > 0 then
                             for _, b in ipairs(books) do
                                 if b.book_id == book_id then
@@ -510,7 +568,7 @@ function Bookshelf:showBookDetail(book)
                             self_ref:showError(T(_("刷新失败:\n%1"), display_error(books)))
                         end
                     end
-                end)
+                end, busy_task)
             end,
         },
     }
